@@ -68,6 +68,9 @@ export const formatAuthErrorMessage = (err: unknown): string => {
   if (code === 'auth/network-request-failed') {
     return 'Lỗi kết nối mạng khi đăng nhập Google. Vui lòng kiểm tra Internet và thử lại.';
   }
+  if (code === 'auth/unauthorized-domain') {
+    return `Tên miền hiện tại (${window.location.hostname}) chưa được cấp phép đăng nhập Google. Vui lòng tải lại trang hoặc kiểm tra cấu hình tên miền.`;
+  }
   return 'Không thể hoàn tất đăng nhập Google. Vui lòng cho phép cửa sổ bật lên và thử lại.';
 };
 
