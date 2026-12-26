@@ -284,6 +284,23 @@ export function OrganizeModal({
               </label>
             )}
           </div>
+
+          {/* Inline execution preview so user confirms once cleanly */}
+          {canProceed && (
+            <div className="rounded-lg bg-[#0E1014] border border-[#242832] px-3.5 py-2.5 text-[11px] text-[#A1A7B3] flex items-center justify-between gap-2">
+              <span>
+                Vị trí:{' '}
+                <strong className="text-[#F4F4F6]">
+                  {placeInsideSource && folder.canAddChildren
+                    ? `Trong "${folder.name}"`
+                    : 'Drive của tôi'}
+                </strong>
+              </span>
+              <span className="font-mono tabular-nums text-[#F2B705] shrink-0">
+                {mode === 'shortcut' ? 'Lối tắt' : 'Sao chép'}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="px-6 py-4 border-t border-[#22252C] flex items-center justify-end gap-2.5">
@@ -299,7 +316,7 @@ export function OrganizeModal({
             disabled={!canProceed}
             className="px-4 py-2 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
-            Tiếp tục xác nhận
+            Tạo thư mục &amp; Lưu ngay
           </button>
         </div>
       </form>

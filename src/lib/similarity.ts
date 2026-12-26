@@ -610,7 +610,8 @@ export interface LocalPatchVerification {
  */
 export function verifyLocalPatchMatch(
   a: DrivePhoto,
-  b: DrivePhoto
+  b: DrivePhoto,
+  sensitivity: 'strict' | 'balanced' | 'relaxed' = 'balanced'
 ): LocalPatchVerification | null {
   if (
     !a.localGrid ||
@@ -728,10 +729,11 @@ export function verifyLocalPatchMatch(
   // Fallback for ultra-minimal flat scenes (e.g. blank wall/sky with < 8 textured interior tiles)
   if (texturedCount < 8) {
     const globalSim = Math.max(0, 1 - bestG / 2);
+    const flatLimit = sensitivity === 'strict' ? 0.05 : sensitivity === 'relaxed' ? 0.12 : 0.08;
     const chromaOk = chromaTop10 <= 0.16 && chromaMean <= 0.06;
-    const isFlatDup = bestG <= 0.08 && chromaOk;
+    const isFlatDup = bestG <= flatLimit && chromaOk;
     const axisReasons: string[] = [];
-    if (bestG > 0.08) axisReasons.push('Khác bối cảnh');
+    if (bestG > flatLimit) axisReasons.push('Khác bối cảnh');
     if (!chromaOk) axisReasons.push('Khác màu/nội dung');
     return {
       available: true,
@@ -749,7 +751,7 @@ export function verifyLocalPatchMatch(
       chromaTop10,
       patchSim: globalSim,
       subjectMatch: isFlatDup,
-      settingMatch: bestG <= 0.08,
+      settingMatch: bestG <= flatLimit,
       contentMatch: chromaOk,
       subjectScore: globalSim,
       settingScore: globalSim,
@@ -800,35 +802,76 @@ export function verifyLocalPatchMatch(
   const settingScore = Math.max(0, Math.min(1, outerWorst));
   const contentScore = Math.max(0, Math.min(1, Math.min(sideWorst, w5) * chromaFactor));
 
-  const chromaOk = chromaTop10 <= 0.2 && chromaMean <= 0.08;
-  const subjectMatch =
-    centerScores.filter((v) => v < 0.72).length <= 1 && centerWorst >= 0.64 && chromaOk;
-  const settingMatch = outerScores.filter((v) => v < 0.72).length <= 2 && outerWorst >= 0.64;
-  const contentMatch =
-    sideScores.filter((v) => v < 0.72).length <= 2 && w5 >= 0.64 && w3 >= 0.58 && chromaOk;
+  const limits =
+    sensitivity === 'strict'
+      ? {
+          mean: 0.9,
+          p10: 0.79,
+          w5: 0.7,
+          w3: 0.64,
+          bad65: 1,
+          pctBad72: 0.045,
+          bad72: 3,
+          chromaTop10: 0.16,
+          chromaMean: 0.06,
+        }
+      : sensitivity === 'relaxed'
+        ? {
+            mean: 0.8,
+            p10: 0.66,
+            w5: 0.55,
+            w3: 0.48,
+            bad65: 4,
+            pctBad72: 0.14,
+            bad72: 8,
+            chromaTop10: 0.24,
+            chromaMean: 0.1,
+          }
+        : {
+            mean: 0.86,
+            p10: 0.74,
+            w5: 0.64,
+            w3: 0.58,
+            bad65: 2,
+            pctBad72: 0.08,
+            bad72: 5,
+            chromaTop10: 0.2,
+            chromaMean: 0.08,
+          };
 
-  // High-precision thresholds calibrated on real event/graduation tripod photos vs burst/crop/blur/exposure duplicates:
-  // - Even same-backdrop diploma handoffs of two different people fail sharply (w5 <= 0.565, bad65 >= 3, pctBad72 >= 11.9%)
-  // - Color-swap/hue-shift edits fail chromaTop10 (0.26 - 0.47 vs <= 0.15 for true duplicates including dark_85)
+  const chromaOk = chromaTop10 <= limits.chromaTop10 && chromaMean <= limits.chromaMean;
+  const subjectMatch =
+    centerScores.filter((v) => v < 0.72).length <= (sensitivity === 'relaxed' ? 2 : 1) &&
+    centerWorst >= limits.w5 &&
+    chromaOk;
+  const settingMatch =
+    outerScores.filter((v) => v < 0.72).length <= (sensitivity === 'relaxed' ? 3 : 2) &&
+    outerWorst >= limits.w5;
+  const contentMatch =
+    sideScores.filter((v) => v < 0.72).length <= (sensitivity === 'relaxed' ? 3 : 2) &&
+    w5 >= limits.w5 &&
+    w3 >= limits.w3 &&
+    chromaOk;
+
   const isDuplicate =
-    mean >= 0.86 &&
-    p10 >= 0.74 &&
-    w5 >= 0.64 &&
-    w3 >= 0.58 &&
-    bad65 <= 2 &&
-    pctBad72 <= 0.08 &&
-    bad72 <= 5 &&
+    mean >= limits.mean &&
+    p10 >= limits.p10 &&
+    w5 >= limits.w5 &&
+    w3 >= limits.w3 &&
+    bad65 <= limits.bad65 &&
+    pctBad72 <= limits.pctBad72 &&
+    bad72 <= limits.bad72 &&
     chromaOk;
 
   const isStrictFarDuplicate =
     isDuplicate &&
-    mean >= 0.9 &&
-    p10 >= 0.78 &&
-    w5 >= 0.7 &&
-    bad65 <= 1 &&
-    pctBad72 <= 0.04 &&
-    chromaTop10 <= 0.16 &&
-    chromaMean <= 0.06;
+    mean >= Math.max(0.88, limits.mean + 0.03) &&
+    p10 >= Math.max(0.75, limits.p10 + 0.03) &&
+    w5 >= Math.max(0.66, limits.w5 + 0.04) &&
+    bad65 <= Math.min(2, limits.bad65) &&
+    pctBad72 <= Math.min(0.06, limits.pctBad72) &&
+    chromaTop10 <= Math.min(0.18, limits.chromaTop10) &&
+    chromaMean <= Math.min(0.07, limits.chromaMean);
 
   const axisReasons: string[] = [];
   if (!subjectMatch) axisReasons.push('Khác chủ thể');
@@ -910,6 +953,9 @@ export function clusterSimilarPhotos(
   similarityThreshold = 84,
   burstWindowSec = 45
 ): { groups: SimilarityGroup[]; ungroupedIds: string[] } {
+  const sensitivity: 'strict' | 'balanced' | 'relaxed' =
+    similarityThreshold >= 88 ? 'strict' : similarityThreshold <= 80 ? 'relaxed' : 'balanced';
+
   const sorted = photos
     .filter((p) => p.dHashHi !== undefined && p.dHashLo !== undefined)
     .sort((a, b) => {
@@ -920,7 +966,8 @@ export function clusterSimilarPhotos(
 
   const MAX_GROUP_SIZE = 20;
   const burstWindowMs = burstWindowSec * 1000;
-  const farMinSim = Math.max(84, similarityThreshold + 2);
+  const farMinSim = Math.max(78, similarityThreshold + 2);
+  const hashGate = sensitivity === 'strict' ? 0.76 : sensitivity === 'relaxed' ? 0.66 : 0.72;
 
   interface Bucket {
     anchor: DrivePhoto;
@@ -959,9 +1006,9 @@ export function clusterSimilarPhotos(
       }
 
       const dSim = dHashSimilarity(photo, anchor);
-      if (dSim < 0.72) continue;
+      if (dSim < hashGate) continue;
       const aSim = aHashSimilarity(photo, anchor);
-      if (aSim !== null && aSim < 0.72) continue;
+      if (aSim !== null && aSim < hashGate) continue;
 
       const timeDiffAnchor =
         photo.captureMs > 0 && anchor.captureMs > 0
@@ -969,7 +1016,7 @@ export function clusterSimilarPhotos(
           : Infinity;
 
       // Stage 2: mandatory local patch + exposure-invariant chroma verification
-      const patch = verifyLocalPatchMatch(photo, anchor);
+      const patch = verifyLocalPatchMatch(photo, anchor, sensitivity);
 
       let matched = false;
       let pairSim = 0;

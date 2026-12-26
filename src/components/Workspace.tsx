@@ -3,7 +3,6 @@ import { User } from 'firebase/auth';
 import {
   FolderOpen,
   Search,
-  Tag,
   FolderPlus,
   Download,
   RefreshCw,
@@ -17,17 +16,25 @@ import {
   X,
   Zap,
   ChevronDown,
-  Folder,
-  Square,
   HardDrive,
+  Undo2,
+  SlidersHorizontal,
+  Keyboard,
+  Sparkles,
+  CheckCheck,
+  LayoutGrid,
+  Play,
 } from 'lucide-react';
 import {
   ConfirmActionConfig,
   DriveFolderInfo,
   DriveFolderListItem,
   DrivePhoto,
+  GridDensity,
   MarkStatus,
+  RecommendedRole,
   ScanProgress,
+  SensitivityPreset,
   SimilarityGroup,
   WorkspaceTab,
 } from '../types';
@@ -35,6 +42,7 @@ import {
   DriveAuthError,
   createDriveFolder,
   downloadPhotosInZipParts,
+  exportPhotosCsv,
   extractFolderId,
   getFolderInfo,
   listPhotosInFolder,
@@ -42,6 +50,7 @@ import {
   organizePhotoToFolder,
 } from '../lib/drive';
 import {
+  assignSessionLabels,
   clusterSimilarPhotos,
   computePhotoFeatures,
   computeVisualSimilarity,
@@ -63,6 +72,9 @@ import { CompareModal } from './CompareModal';
 import { LabelBucketSummary, OrganizeModal, OrganizeRequest } from './OrganizeModal';
 import { DownloadModal, DownloadRequest } from './DownloadModal';
 import { ConfirmDialog } from './ConfirmDialog';
+import { FloatingSelectionBar } from './FloatingSelectionBar';
+import { SmartToolsPanel } from './SmartToolsPanel';
+import { ShortcutsModal } from './ShortcutsModal';
 
 interface WorkspaceProps {
   user: User | null;
@@ -81,12 +93,54 @@ interface NoticeBanner {
   linkUrl?: string;
   linkLabel?: string;
   showQuickActions?: boolean;
+  showUndo?: boolean;
 }
 
+interface UndoPhotoState {
+  mark: MarkStatus;
+  folderLabel?: string;
+  recommendedRole?: RecommendedRole;
+  groupId?: string;
+  duplicateOfId?: string;
+  duplicateOfName?: string;
+  similarityToBest?: number;
+}
+
+interface UndoSnapshot {
+  label: string;
+  photoStates: Map<string, UndoPhotoState>;
+  groups: SimilarityGroup[];
+}
+
+interface StoredPrefs {
+  sensitivity?: SensitivityPreset;
+  burstWindowSec?: number;
+  gridDensity?: GridDensity;
+  dimFlagged?: boolean;
+  autoAdvance?: boolean;
+  includeSubfolders?: boolean;
+}
+
+const PREFS_STORAGE_KEY = 'framepick_workspace_prefs_v1';
 const GROUPS_PAGE_SIZE = 20;
 const PHOTOS_PAGE_SIZE = 60;
-const DEFAULT_SIMILARITY_THRESHOLD = 84;
-const DEFAULT_BURST_WINDOW_SEC = 45;
+const MAX_UNDO_STACK = 15;
+
+function sensitivityToThreshold(preset: SensitivityPreset): number {
+  if (preset === 'strict') return 90;
+  if (preset === 'relaxed') return 78;
+  return 84;
+}
+
+function loadStoredPrefs(): StoredPrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as StoredPrefs;
+  } catch {
+    return {};
+  }
+}
 
 export function Workspace({
   user,
@@ -98,9 +152,13 @@ export function Workspace({
   onSignOut,
   onExitLocalMode,
 }: WorkspaceProps) {
+  const initialPrefs = useMemo(() => loadStoredPrefs(), []);
+
   // Folder picker state
   const [folderUrlInput, setFolderUrlInput] = useState('');
-  const [includeSubfolders, setIncludeSubfolders] = useState(true);
+  const [includeSubfolders, setIncludeSubfolders] = useState(
+    initialPrefs.includeSubfolders ?? true
+  );
   const [recentFolders, setRecentFolders] = useState<DriveFolderListItem[]>([]);
   const [isLoadingFolders, setIsLoadingFolders] = useState(true);
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -111,6 +169,39 @@ export function Workspace({
   const [isLoadingPhotos, setIsLoadingPhotos] = useState(false);
   const [photos, setPhotos] = useState<DrivePhoto[]>([]);
   const [groups, setGroups] = useState<SimilarityGroup[]>([]);
+
+  // Persisted user preferences
+  const [sensitivity, setSensitivity] = useState<SensitivityPreset>(
+    initialPrefs.sensitivity || 'balanced'
+  );
+  const [burstWindowSec, setBurstWindowSec] = useState<number>(
+    initialPrefs.burstWindowSec || 45
+  );
+  const [gridDensity, setGridDensity] = useState<GridDensity>(
+    initialPrefs.gridDensity || 'comfortable'
+  );
+  const [dimFlagged, setDimFlagged] = useState<boolean>(initialPrefs.dimFlagged ?? true);
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(initialPrefs.autoAdvance ?? true);
+  const [smartToolsOpen, setSmartToolsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [undoStack, setUndoStack] = useState<UndoSnapshot[]>([]);
+
+  // Persist user preferences to localStorage
+  useEffect(() => {
+    try {
+      const payload: StoredPrefs = {
+        sensitivity,
+        burstWindowSec,
+        gridDensity,
+        dimFlagged,
+        autoAdvance,
+        includeSubfolders,
+      };
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [sensitivity, burstWindowSec, gridDensity, dimFlagged, autoAdvance, includeSubfolders]);
 
   // UI view state & pagination (keeps DOM butter-smooth for 2,000+ photos)
   const [tab, setTab] = useState<WorkspaceTab>('all');
@@ -127,9 +218,12 @@ export function Workspace({
   const localFilesInputRef = useRef<HTMLInputElement>(null);
   const localLoadTokenRef = useRef(0);
   const lastConsumedFilesRef = useRef<File[] | null>(null);
+  const lastSelectedIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const photosRef = useRef<DrivePhoto[]>([]);
   photosRef.current = photos;
+  const groupsRef = useRef<SimilarityGroup[]>([]);
+  groupsRef.current = groups;
 
   // Sorting & filtering state (works across BOTH groups & photo grids!)
   const [groupSort, setGroupSort] = useState<'time-asc' | 'time-desc' | 'size-desc' | 'sim-desc'>(
@@ -244,6 +338,8 @@ export function Workspace({
     setSelectedIds(new Set());
     setFocusedPhotoId(null);
     setLabelDraft('');
+    setUndoStack([]);
+    lastSelectedIdRef.current = null;
     setVisibleGroupsCount(GROUPS_PAGE_SIZE);
     setVisibleStandaloneCount(PHOTOS_PAGE_SIZE);
     setVisibleGridCount(PHOTOS_PAGE_SIZE);
@@ -517,12 +613,64 @@ export function Workspace({
     }
   };
 
-  const handleMark = useCallback((photoId: string, mark: MarkStatus) => {
-    setFocusedPhotoId(photoId);
-    setPhotos((prev) =>
-      prev.map((p) => (p.id === photoId ? { ...p, mark, syncedToDrive: false } : p))
-    );
+  const navigablePhotoIdsRef = useRef<string[]>([]);
+
+  const pushUndoSnapshot = useCallback((label: string) => {
+    const snapMap = new Map<string, UndoPhotoState>();
+    for (const p of photosRef.current) {
+      snapMap.set(p.id, {
+        mark: p.mark,
+        folderLabel: p.folderLabel,
+        recommendedRole: p.recommendedRole,
+        groupId: p.groupId,
+        duplicateOfId: p.duplicateOfId,
+        duplicateOfName: p.duplicateOfName,
+        similarityToBest: p.similarityToBest,
+      });
+    }
+    const groupsSnap = groupsRef.current.map((g) => ({ ...g, photoIds: [...g.photoIds] }));
+    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_STACK - 1)), { label, photoStates: snapMap, groups: groupsSnap }]);
   }, []);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setPhotos((curr) =>
+        curr.map((p) => {
+          const saved = last.photoStates.get(p.id);
+          if (!saved) return p;
+          return {
+            ...p,
+            mark: saved.mark,
+            folderLabel: saved.folderLabel,
+            recommendedRole: saved.recommendedRole,
+            groupId: saved.groupId,
+            duplicateOfId: saved.duplicateOfId,
+            duplicateOfName: saved.duplicateOfName,
+            similarityToBest: saved.similarityToBest,
+          };
+        })
+      );
+      setGroups(last.groups);
+      setNotice({
+        type: 'info',
+        text: `Đã hoàn tác: ${last.label}.`,
+      });
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const handleMark = useCallback(
+    (photoId: string, mark: MarkStatus) => {
+      pushUndoSnapshot('đánh dấu ảnh');
+      setFocusedPhotoId(photoId);
+      setPhotos((prev) =>
+        prev.map((p) => (p.id === photoId ? { ...p, mark, syncedToDrive: false } : p))
+      );
+    },
+    [pushUndoSnapshot]
+  );
 
   const handleUpdateTags = useCallback((photoId: string, tags: string[]) => {
     setPhotos((prev) =>
@@ -530,24 +678,54 @@ export function Workspace({
     );
   }, []);
 
-  const handleToggleSelect = useCallback((photoId: string) => {
+  const handleToggleSelect = useCallback((photoId: string, shiftKey = false) => {
     setFocusedPhotoId(photoId);
+    const navIds = navigablePhotoIdsRef.current;
+    if (shiftKey && lastSelectedIdRef.current && navIds.length > 0) {
+      const a = navIds.indexOf(lastSelectedIdRef.current);
+      const b = navIds.indexOf(photoId);
+      if (a >= 0 && b >= 0) {
+        const [start, end] = a < b ? [a, b] : [b, a];
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (let i = start; i <= end; i++) {
+            next.add(navIds[i]);
+          }
+          return next;
+        });
+        lastSelectedIdRef.current = photoId;
+        return;
+      }
+    }
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(photoId)) next.delete(photoId);
       else next.add(photoId);
       return next;
     });
+    lastSelectedIdRef.current = photoId;
+  }, []);
+
+  const handleSelectAllVisible = useCallback(() => {
+    const navIds = navigablePhotoIdsRef.current;
+    if (navIds.length === 0) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of navIds) next.add(id);
+      return next;
+    });
   }, []);
 
   const handleClearSelection = useCallback(() => {
     setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
   }, []);
 
   const handleAssignLabelToSelected = (e?: React.FormEvent) => {
     e?.preventDefault();
     const cleaned = labelDraft.trim();
     if (!cleaned || selectedIds.size === 0) return;
+    pushUndoSnapshot(`gán nhãn "${cleaned}"`);
     setPhotos((prev) =>
       prev.map((p) =>
         selectedIds.has(p.id) ? { ...p, folderLabel: cleaned, syncedToDrive: false } : p
@@ -555,16 +733,33 @@ export function Workspace({
     );
     setNotice({
       type: 'success',
-      text: `Đã gán nhãn thư mục "${cleaned}" cho ${selectedIds.size.toLocaleString('vi-VN')} ảnh. Nhấn "Gán nhãn vào thư mục" để tạo thư mục riêng trên Drive (không xoá ảnh gốc).`,
+      text: `Đã gán nhãn thư mục "${cleaned}" cho ${selectedIds.size.toLocaleString('vi-VN')} ảnh.`,
+      showUndo: true,
     });
     setLabelDraft('');
   };
 
   const handleMarkSelected = (mark: MarkStatus) => {
     if (selectedIds.size === 0) return;
+    pushUndoSnapshot(`đánh dấu hàng loạt (${selectedIds.size} ảnh)`);
+    const labelMap: Record<MarkStatus, string | undefined> = {
+      keep: '01_Anh_Dep_Giu_Lai',
+      duplicate: '02_Anh_Trung_Lap',
+      blurry: '03_Anh_Mo_Can_Xem',
+      unreviewed: undefined,
+    };
     setPhotos((prev) =>
-      prev.map((p) => (selectedIds.has(p.id) ? { ...p, mark, syncedToDrive: false } : p))
+      prev.map((p) =>
+        selectedIds.has(p.id)
+          ? { ...p, mark, folderLabel: labelMap[mark] ?? p.folderLabel, syncedToDrive: false }
+          : p
+      )
     );
+    setNotice({
+      type: 'success',
+      text: `Đã cập nhật trạng thái cho ${selectedIds.size.toLocaleString('vi-VN')} ảnh.`,
+      showUndo: true,
+    });
   };
 
   const handleDownloadConfirm = async (req: DownloadRequest) => {
@@ -792,8 +987,8 @@ export function Workspace({
           setPhotos([...workingPhotos]);
           const partialGroups = applyClustering(
             workingPhotos,
-            DEFAULT_SIMILARITY_THRESHOLD,
-            DEFAULT_BURST_WINDOW_SEC
+            sensitivityToThreshold(sensitivity),
+            burstWindowSec
           );
           setScanProgress({ phase: 'idle', current: 0, total: 0, label: '' });
           setNotice({
@@ -873,8 +1068,8 @@ export function Workspace({
 
     const newGroups = applyClustering(
       workingPhotos,
-      DEFAULT_SIMILARITY_THRESHOLD,
-      DEFAULT_BURST_WINDOW_SEC
+      sensitivityToThreshold(sensitivity),
+      burstWindowSec
     );
     let finalGroups = newGroups;
     let enriched = enrichPhotosWithGroups(workingPhotos, newGroups, true);
@@ -1229,88 +1424,523 @@ export function Workspace({
     });
   };
 
-  const applyGroupSuggestionNow = (group: SimilarityGroup) => {
-    const idSet = new Set(group.photoIds);
-    setPhotos((prev) => {
-      const groupPhotos = prev.filter((p) => idSet.has(p.id));
-      const bestId = pickBestPhotoInGroup(groupPhotos)?.id;
+  const applyGroupSuggestionNow = useCallback(
+    (group: SimilarityGroup) => {
+      pushUndoSnapshot(`chốt nhóm "${group.title}"`);
+      const idSet = new Set(group.photoIds);
+      setPhotos((prev) => {
+        const groupPhotos = prev.filter((p) => idSet.has(p.id));
+        const bestId = pickBestPhotoInGroup(groupPhotos)?.id;
 
-      return prev.map((p) => {
-        if (!idSet.has(p.id)) return p;
-        if (p.id === bestId) {
-          return { ...p, mark: 'keep', folderLabel: '01_Anh_Dep_Giu_Lai', syncedToDrive: false };
-        }
-        if (p.recommendedRole === 'blurry') {
-          return { ...p, mark: 'blurry', folderLabel: '03_Anh_Mo_Can_Xem', syncedToDrive: false };
-        }
-        return { ...p, mark: 'duplicate', folderLabel: '02_Anh_Trung_Lap', syncedToDrive: false };
+        return prev.map((p) => {
+          if (!idSet.has(p.id)) return p;
+          if (p.id === bestId) {
+            return { ...p, mark: 'keep', folderLabel: '01_Anh_Dep_Giu_Lai', syncedToDrive: false };
+          }
+          if (p.recommendedRole === 'blurry') {
+            return { ...p, mark: 'blurry', folderLabel: '03_Anh_Mo_Can_Xem', syncedToDrive: false };
+          }
+          return { ...p, mark: 'duplicate', folderLabel: '02_Anh_Trung_Lap', syncedToDrive: false };
+        });
       });
-    });
-  };
-
-  const handleApplyGroupSuggestion = (group: SimilarityGroup) => {
-    if (group.photoIds.length >= 4) {
-      setConfirmConfig({
-        title: `Chốt tự động ảnh OK nhất trong "${group.title}"?`,
-        description:
-          'Ứng dụng sẽ giữ lại 1 tấm có điểm cao nhất và đánh dấu trùng/mờ cho các ảnh còn lại trong nhóm này.',
-        details: [
-          `Tổng số ảnh trong nhóm: ${group.photoIds.length} ảnh`,
-          'Các lựa chọn thủ công trước đó trong nhóm này sẽ được cập nhật lại.',
-        ],
-        confirmLabel: 'Chốt nhóm này',
-        onConfirm: async () => {
-          setConfirmConfig(null);
-          applyGroupSuggestionNow(group);
-        },
+      setNotice({
+        type: 'success',
+        text: `Đã chốt ảnh OK nhất trong "${group.title}".`,
+        showUndo: true,
       });
-      return;
-    }
-    applyGroupSuggestionNow(group);
-  };
+    },
+    [pushUndoSnapshot]
+  );
 
-  const handleKeepOnlyInGroup = (groupId: string, keepPhotoId: string) => {
-    const targetGroup = groups.find((g) => g.id === groupId);
-    if (!targetGroup) return;
-    const idSet = new Set(targetGroup.photoIds);
+  const handleApplyGroupSuggestion = useCallback(
+    (group: SimilarityGroup) => {
+      applyGroupSuggestionNow(group);
+    },
+    [applyGroupSuggestionNow]
+  );
 
-    setGroups((prevGroups) =>
-      prevGroups.map((g) => (g.id === groupId ? { ...g, anchorPhotoId: keepPhotoId } : g))
-    );
+  const handleKeepOnlyInGroup = useCallback(
+    (groupId: string, keepPhotoId: string) => {
+      const targetGroup = groupsRef.current.find((g) => g.id === groupId);
+      if (!targetGroup) return;
+      pushUndoSnapshot(`chọn ảnh giữ trong "${targetGroup.title}"`);
+      const idSet = new Set(targetGroup.photoIds);
 
-    setPhotos((prev) => {
-      const keeper = prev.find((p) => p.id === keepPhotoId);
-      return prev.map((p) => {
-        if (!idSet.has(p.id)) return p;
-        if (p.id === keepPhotoId) {
+      setGroups((prevGroups) =>
+        prevGroups.map((g) => (g.id === groupId ? { ...g, anchorPhotoId: keepPhotoId } : g))
+      );
+
+      setPhotos((prev) => {
+        const keeper = prev.find((p) => p.id === keepPhotoId);
+        return prev.map((p) => {
+          if (!idSet.has(p.id)) return p;
+          if (p.id === keepPhotoId) {
+            return {
+              ...p,
+              mark: 'keep',
+              recommendedRole: 'best',
+              duplicateOfId: undefined,
+              duplicateOfName: undefined,
+              similarityToBest: undefined,
+              folderLabel: '01_Anh_Dep_Giu_Lai',
+              syncedToDrive: false,
+            };
+          }
+          const sim = keeper ? computeVisualSimilarity(p, keeper) : p.similarityToBest;
           return {
             ...p,
-            mark: 'keep',
-            recommendedRole: 'best',
+            mark: 'duplicate',
+            recommendedRole: 'similar',
+            duplicateOfId: keeper?.id,
+            duplicateOfName: keeper?.name,
+            similarityToBest: sim,
+            folderLabel: '02_Anh_Trung_Lap',
+            syncedToDrive: false,
+          };
+        });
+      });
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleKeepAllInGroup = useCallback(
+    (groupId: string) => {
+      const targetGroup = groupsRef.current.find((g) => g.id === groupId);
+      if (!targetGroup) return;
+      pushUndoSnapshot(`tách nhóm "${targetGroup.title}"`);
+      const idSet = new Set(targetGroup.photoIds);
+      setGroups((prev) => prev.filter((g) => g.id !== groupId));
+      setPhotos((prev) =>
+        prev.map((p) => {
+          if (!idSet.has(p.id)) return p;
+          return {
+            ...p,
+            groupId: undefined,
             duplicateOfId: undefined,
             duplicateOfName: undefined,
             similarityToBest: undefined,
+            recommendedRole: 'unique',
+            mark: 'keep',
             folderLabel: '01_Anh_Dep_Giu_Lai',
             syncedToDrive: false,
           };
-        }
-        const sim = keeper ? computeVisualSimilarity(p, keeper) : p.similarityToBest;
-        return {
-          ...p,
-          mark: 'duplicate',
-          recommendedRole: 'similar',
-          duplicateOfId: keeper?.id,
-          duplicateOfName: keeper?.name,
-          similarityToBest: sim,
-          folderLabel: '02_Anh_Trung_Lap',
-          syncedToDrive: false,
-        };
+        })
+      );
+      setNotice({
+        type: 'info',
+        text: `Đã tách "${targetGroup.title}" và giữ toàn bộ ${targetGroup.photoIds.length} ảnh riêng biệt.`,
+        showUndo: true,
       });
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleChangeSensitivity = useCallback(
+    (nextPreset: SensitivityPreset, nextBurstSec: number) => {
+      if (photosRef.current.length === 0) return;
+      pushUndoSnapshot('đổi độ nhạy gom trùng');
+      setSensitivity(nextPreset);
+      setBurstWindowSec(nextBurstSec);
+      const threshold = sensitivityToThreshold(nextPreset);
+      const newGroups = applyClustering(photosRef.current, threshold, nextBurstSec);
+      const enriched = enrichPhotosWithGroups(photosRef.current, newGroups, true);
+      setPhotos(enriched);
+      const keepTotal = enriched.filter((p) => p.mark === 'keep').length;
+      const presetName =
+        nextPreset === 'strict' ? 'Chặt' : nextPreset === 'relaxed' ? 'Mở rộng' : 'Cân bằng';
+      setNotice({
+        type: 'success',
+        text: `Đã gom lại tức thì (${presetName} · ${nextBurstSec}s): ${newGroups.length} nhóm trùng, giữ ${keepTotal.toLocaleString('vi-VN')} ảnh OK.`,
+        showUndo: true,
+      });
+    },
+    [pushUndoSnapshot, applyClustering, enrichPhotosWithGroups]
+  );
+
+  const handleAutoPickAllGroups = useCallback(() => {
+    if (groupsRef.current.length === 0) return;
+    pushUndoSnapshot('chốt #1 tất cả nhóm');
+    const enriched = enrichPhotosWithGroups(photosRef.current, groupsRef.current, true);
+    setPhotos(enriched);
+    const keepTotal = enriched.filter((p) => p.mark === 'keep').length;
+    setNotice({
+      type: 'success',
+      text: `Đã chốt lại #1 cho toàn bộ ${groupsRef.current.length} nhóm (${keepTotal.toLocaleString('vi-VN')} ảnh giữ lại).`,
+      showUndo: true,
     });
-  };
+  }, [pushUndoSnapshot, enrichPhotosWithGroups]);
+
+  const handleAutoSessionLabels = useCallback(
+    (gapMinutes = 20) => {
+      if (photosRef.current.length === 0) return;
+      pushUndoSnapshot('tự chia nhãn theo buổi chụp');
+      const sessionMap = assignSessionLabels(photosRef.current, gapMinutes);
+      const uniqueSessions = new Set(sessionMap.values()).size;
+      setPhotos((prev) =>
+        prev.map((p) => ({
+          ...p,
+          folderLabel: sessionMap.get(p.id) || p.folderLabel,
+          syncedToDrive: false,
+        }))
+      );
+      setNotice({
+        type: 'success',
+        text: `Đã tự chia thành ${uniqueSessions} nhãn buổi chụp theo mốc thời gian (nghỉ ≥ ${gapMinutes} phút).`,
+        showUndo: true,
+      });
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleExportCsv = useCallback(() => {
+    if (!activeFolder || photosRef.current.length === 0) return;
+    exportPhotosCsv(photosRef.current, activeFolder.name);
+    setNotice({
+      type: 'success',
+      text: `Đã xuất báo cáo CSV gồm ${photosRef.current.length.toLocaleString('vi-VN')} ảnh (độ nét, trạng thái, thẻ, liên kết).`,
+    });
+  }, [activeFolder]);
+
+  const handleAiVerifyGroups = useCallback(
+    async (targetGroups: SimilarityGroup[]) => {
+      if (targetGroups.length === 0) return;
+      abortRef.current = false;
+      pushUndoSnapshot('đối chiếu AI các nhóm trùng');
+
+      const targetGroupIds = new Set(targetGroups.map((g) => g.id));
+      const photoMap = new Map(photosRef.current.map((p) => [p.id, p]));
+      const verifiedOut: SimilarityGroup[] = [];
+      let done = 0;
+      let splitUnique = 0;
+      let verifiedCount = 0;
+      let fatalError: string | null = null;
+
+      setScanProgress({
+        phase: 'ai-groups',
+        current: 0,
+        total: targetGroups.length,
+        label: `Đang gọi AI đối chiếu ${targetGroups.length} nhóm (0/${targetGroups.length})...`,
+      });
+
+      const verifyOne = async (group: SimilarityGroup): Promise<SimilarityGroup[]> => {
+        const members = group.photoIds
+          .map((id) => photoMap.get(id))
+          .filter((p): p is DrivePhoto => Boolean(p));
+        if (members.length < 2) return [];
+        const anchor = pickBestPhotoInGroup(members) || members[0];
+        const sendMembers =
+          members.length <= 8
+            ? members
+            : [anchor, ...members.filter((m) => m.id !== anchor.id).slice(0, 7)];
+        const sentSet = new Set(sendMembers.map((m) => m.id));
+        const extraMembers = members.filter((m) => !sentSet.has(m.id));
+
+        const payloads = await Promise.all(
+          sendMembers.map(async (m) => {
+            const dataUrl = await fetchAiThumbnailDataUrl(m.id, token, 512, m.localFile);
+            if (!dataUrl) return null;
+            return {
+              id: m.id,
+              name: m.name,
+              captureTime: m.captureLabel || undefined,
+              dataUrl,
+            };
+          })
+        );
+        const validPayloads = payloads.filter(
+          (item): item is NonNullable<typeof item> => item !== null
+        );
+        if (validPayloads.length < 2) return [group];
+
+        const res = await fetch('/api/ai/analyze-group', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ photos: validPayloads }),
+        });
+        const data = (await res.json()) as {
+          subGroups?: Array<{
+            subGroupId: number;
+            title: string;
+            summary: string;
+            subject?: string;
+            setting?: string;
+            content?: string;
+          }>;
+          photos?: Array<{
+            id: string;
+            subGroupId: number;
+            differsIn?: 'none' | 'subject' | 'setting' | 'content' | 'multiple';
+            sharpnessScore?: number;
+            exposureNote?: string;
+            focusNote?: string;
+            recommendedRole?: RecommendedRole;
+            reason?: string;
+            tags?: string[];
+          }>;
+          error?: string;
+          fatal?: boolean;
+        };
+        if (!res.ok) {
+          if (data.fatal || res.status === 403 || res.status === 429) {
+            fatalError = data.error || 'Không thể gọi Gemini AI.';
+          }
+          return [group];
+        }
+
+        verifiedCount++;
+        const aiPhotos = Array.isArray(data.photos) ? data.photos : [];
+        const aiSubGroups = Array.isArray(data.subGroups) ? data.subGroups : [];
+        const subMetaMap = new Map(aiSubGroups.map((sg) => [sg.subGroupId, sg]));
+        const bucketMap = new Map<number, DrivePhoto[]>();
+        const handledIds = new Set<string>();
+
+        for (const ap of aiPhotos) {
+          const target = photoMap.get(ap.id);
+          if (!target) continue;
+          handledIds.add(ap.id);
+          const updated: DrivePhoto = {
+            ...target,
+            aiAnalyzed: true,
+            sharpnessScore:
+              typeof ap.sharpnessScore === 'number'
+                ? Math.round(Math.max(1, Math.min(10, ap.sharpnessScore)) * 10) / 10
+                : target.sharpnessScore,
+            exposureNote: ap.exposureNote || target.exposureNote,
+            focusNote: ap.focusNote || target.focusNote,
+            recommendedRole: ap.recommendedRole || target.recommendedRole,
+            aiReason: ap.reason || target.aiReason,
+            differsIn: ap.differsIn || 'none',
+            tags: Array.from(
+              new Set([
+                ...target.tags,
+                ...(Array.isArray(ap.tags) ? ap.tags.slice(0, 5) : []),
+              ])
+            ).slice(0, 10),
+          };
+          photoMap.set(ap.id, updated);
+          const list = bucketMap.get(ap.subGroupId) || [];
+          list.push(updated);
+          bucketMap.set(ap.subGroupId, list);
+        }
+
+        const outGroups: SimilarityGroup[] = [];
+        for (const [sgId, sgPhotos] of bucketMap.entries()) {
+          const sgMeta = subMetaMap.get(sgId);
+          if (sgPhotos.length < 2) {
+            splitUnique += sgPhotos.length;
+            for (const solo of sgPhotos) {
+              const isBlurrySolo =
+                solo.recommendedRole === 'blurry' ||
+                (solo.sharpnessScore !== undefined && solo.sharpnessScore < 3.6);
+              photoMap.set(solo.id, {
+                ...solo,
+                groupId: undefined,
+                duplicateOfId: undefined,
+                duplicateOfName: undefined,
+                similarityToBest: undefined,
+                recommendedRole: isBlurrySolo ? 'blurry' : 'unique',
+                mark: isBlurrySolo ? 'blurry' : 'keep',
+                folderLabel: isBlurrySolo ? '03_Anh_Mo_Can_Xem' : '01_Anh_Dep_Giu_Lai',
+              });
+            }
+            continue;
+          }
+          const best = pickBestPhotoInGroup(sgPhotos) || sgPhotos[0];
+          const sims = sgPhotos
+            .filter((m) => m.id !== best.id)
+            .map((m) => computeVisualSimilarity(m, best));
+          const firstMs =
+            Math.min(...sgPhotos.map((m) => m.captureMs || 0).filter(Boolean), 0) ||
+            sgPhotos[0].captureMs ||
+            0;
+          const lastMs = Math.max(...sgPhotos.map((m) => m.captureMs || 0), firstMs);
+          const rangeText = formatTimeRange(firstMs, lastMs);
+          outGroups.push({
+            id: `${group.id}-ai-${sgId}`,
+            title: sgMeta?.title
+              ? `${sgMeta.title}${rangeText ? ` · ${rangeText}` : ''}`
+              : group.title,
+            summary: sgMeta?.summary || `${sgPhotos.length} ảnh trùng chủ thể, bối cảnh & nội dung`,
+            subject: sgMeta?.subject,
+            setting: sgMeta?.setting,
+            content: sgMeta?.content,
+            photoIds: sgPhotos.map((m) => m.id),
+            source: 'ai',
+            avgSimilarity:
+              sims.length > 0
+                ? Math.round(sims.reduce((s, v) => s + v, 0) / sims.length)
+                : undefined,
+            maxSimilarity: sims.length > 0 ? Math.max(...sims) : undefined,
+            anchorPhotoId: best.id,
+            firstCaptureMs: firstMs,
+            lastCaptureMs: lastMs,
+          });
+        }
+
+        for (const extra of extraMembers) {
+          if (!handledIds.has(extra.id) && outGroups.length > 0) {
+            outGroups[0].photoIds.push(extra.id);
+          }
+        }
+        return outGroups;
+      };
+
+      for (let i = 0; i < targetGroups.length; i += 2) {
+        if (abortRef.current || fatalError) {
+          verifiedOut.push(...targetGroups.slice(i));
+          break;
+        }
+        const batch = targetGroups.slice(i, i + 2);
+        const batchRes = await Promise.all(
+          batch.map((g) => verifyOne(g).catch(() => [g]))
+        );
+        for (const list of batchRes) verifiedOut.push(...list);
+        done += batch.length;
+        setScanProgress({
+          phase: 'ai-groups',
+          current: Math.min(done, targetGroups.length),
+          total: targetGroups.length,
+          label: `Đang đối chiếu AI (${Math.min(done, targetGroups.length)}/${targetGroups.length} nhóm)...`,
+        });
+      }
+
+      const untouchedGroups = groupsRef.current.filter((g) => !targetGroupIds.has(g.id));
+      const mergedGroups = [...untouchedGroups, ...verifiedOut].sort(
+        (a, b) => (a.firstCaptureMs || 0) - (b.firstCaptureMs || 0)
+      );
+      const mergedPhotos = photosRef.current.map((p) => photoMap.get(p.id) || p);
+      const enriched = enrichPhotosWithGroups(mergedPhotos, mergedGroups, false);
+      setGroups(mergedGroups);
+      setPhotos(enriched);
+      setScanProgress({ phase: 'done', current: 1, total: 1, label: 'Hoàn tất đối chiếu AI' });
+
+      if (fatalError) {
+        setNotice({ type: 'error', text: fatalError });
+      } else {
+        setNotice({
+          type: 'success',
+          text:
+            splitUnique > 0
+              ? `AI đã đối chiếu xong ${verifiedCount} nhóm và tách riêng ${splitUnique} ảnh không trùng.`
+              : `AI đã đối chiếu xong ${verifiedCount} nhóm và cập nhật điểm nét/thẻ.`,
+          showUndo: true,
+        });
+      }
+    },
+    [token, pushUndoSnapshot, enrichPhotosWithGroups]
+  );
+
+  const handleRunAiTagging = useCallback(
+    async (targetPhotos: DrivePhoto[]) => {
+      if (targetPhotos.length === 0) return;
+      abortRef.current = false;
+      const capped = targetPhotos.slice(0, 60);
+      const photoMap = new Map(photosRef.current.map((p) => [p.id, p]));
+      let taggedCount = 0;
+      let done = 0;
+      let fatalError: string | null = null;
+
+      setScanProgress({
+        phase: 'ai-tags',
+        current: 0,
+        total: capped.length,
+        label: `Đang dùng AI gắn thẻ & soi nét (0/${capped.length} ảnh)...`,
+      });
+
+      const batchSize = 6;
+      for (let i = 0; i < capped.length; i += batchSize) {
+        if (abortRef.current || fatalError) break;
+        const batch = capped.slice(i, i + batchSize);
+        const payloads = await Promise.all(
+          batch.map(async (m) => {
+            const dataUrl = await fetchAiThumbnailDataUrl(m.id, token, 448, m.localFile);
+            if (!dataUrl) return null;
+            return { id: m.id, name: m.name, dataUrl };
+          })
+        );
+        const validPayloads = payloads.filter(
+          (item): item is NonNullable<typeof item> => item !== null
+        );
+        if (validPayloads.length > 0) {
+          try {
+            const res = await fetch('/api/ai/tag-photos', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ photos: validPayloads }),
+            });
+            const data = (await res.json()) as {
+              photos?: Array<{
+                id: string;
+                sharpnessScore?: number;
+                exposureNote?: string;
+                focusNote?: string;
+                recommendedRole?: RecommendedRole;
+                reason?: string;
+                tags?: string[];
+              }>;
+              error?: string;
+              fatal?: boolean;
+            };
+            if (!res.ok) {
+              if (data.fatal || res.status === 403 || res.status === 429) {
+                fatalError = data.error || 'Không thể gọi Gemini AI gắn thẻ.';
+              }
+            } else if (Array.isArray(data.photos)) {
+              for (const ap of data.photos) {
+                const existing = photoMap.get(ap.id);
+                if (!existing) continue;
+                taggedCount++;
+                photoMap.set(ap.id, {
+                  ...existing,
+                  aiAnalyzed: true,
+                  sharpnessScore:
+                    typeof ap.sharpnessScore === 'number'
+                      ? Math.round(Math.max(1, Math.min(10, ap.sharpnessScore)) * 10) / 10
+                      : existing.sharpnessScore,
+                  exposureNote: ap.exposureNote || existing.exposureNote,
+                  focusNote: ap.focusNote || existing.focusNote,
+                  recommendedRole: ap.recommendedRole || existing.recommendedRole,
+                  aiReason: ap.reason || existing.aiReason,
+                  tags: Array.from(
+                    new Set([
+                      ...existing.tags,
+                      ...(Array.isArray(ap.tags) ? ap.tags.slice(0, 6) : []),
+                    ])
+                  ).slice(0, 10),
+                  syncedToDrive: false,
+                });
+              }
+            }
+          } catch {
+            // Continue next batch
+          }
+        }
+        done += batch.length;
+        setPhotos((prev) => prev.map((p) => photoMap.get(p.id) || p));
+        setScanProgress({
+          phase: 'ai-tags',
+          current: Math.min(done, capped.length),
+          total: capped.length,
+          label: `Đang dùng AI gắn thẻ & soi nét (${Math.min(done, capped.length)}/${capped.length} ảnh)...`,
+        });
+      }
+
+      setScanProgress({ phase: 'done', current: 1, total: 1, label: 'Hoàn tất gắn thẻ AI' });
+      if (fatalError) {
+        setNotice({ type: 'error', text: fatalError });
+      } else {
+        setNotice({
+          type: 'success',
+          text: `Đã gắn thẻ AI & chấm nét xong cho ${taggedCount.toLocaleString('vi-VN')} ảnh${targetPhotos.length > 60 ? ' (tối đa 60 ảnh mỗi lượt để giữ tốc độ)' : ''}.`,
+        });
+      }
+    },
+    [token]
+  );
 
   // Organize into labeled Drive subfolders (STRICTLY copy/shortcut only — NEVER deletes or moves originals!)
-  const handleOrganizeSubmit = (req: OrganizeRequest) => {
+  // Executes directly from OrganizeModal confirmation (single-step, zero double-modal friction)
+  const handleOrganizeSubmit = async (req: OrganizeRequest) => {
     if (!activeFolder || !token) return;
     setOrganizeOpen(false);
 
@@ -1340,103 +1970,83 @@ export function Workspace({
     const totalOps = allBuckets.reduce((sum, b) => sum + b.list.length, 0);
     if (totalOps === 0) return;
 
-    const modeLabel =
-      req.mode === 'shortcut'
-        ? 'Tạo lối tắt (không tốn thêm dung lượng Drive)'
-        : 'Sao chép thành tệp riêng';
+    abortRef.current = false;
 
-    setConfirmConfig({
-      title: `Tạo thư mục nhãn "${req.folderName}" trên Google Drive?`,
-      description:
-        'Xác nhận tạo các thư mục con và đưa ảnh vào bằng lối tắt hoặc bản sao. Đảm bảo không xoá và không di chuyển bất kỳ ảnh nào trong link gốc.',
-      details: [
-        `Chế độ: ${modeLabel}`,
-        `Vị trí: ${req.placeInsideSource ? `Bên trong "${activeFolder.name}"` : 'Drive của tôi'}`,
-        ...allBuckets.map((b) => `${b.name}: ${b.list.length.toLocaleString('vi-VN')} ảnh`),
-        ...(req.writeTags ? ['Kèm ghi nhãn và thẻ AI vào mô tả bản sao/lối tắt.'] : []),
-      ],
-      confirmLabel: 'Xác nhận gán nhãn vào thư mục',
-      onConfirm: async () => {
-        setConfirmConfig(null);
-        abortRef.current = false;
+    try {
+      setScanProgress({
+        phase: 'writing-drive',
+        current: 0,
+        total: totalOps,
+        label: `Đang tạo thư mục "${req.folderName}"...`,
+      });
 
-        try {
+      const rootFolder = await createDriveFolder(
+        token,
+        req.folderName,
+        req.placeInsideSource ? activeFolder.id : undefined
+      );
+
+      let processed = 0;
+      let failed = 0;
+      let done = 0;
+      const concurrency = 4;
+
+      for (const bucket of allBuckets) {
+        if (abortRef.current) break;
+        const subFolder = await createDriveFolder(token, bucket.name, rootFolder.id);
+        for (let i = 0; i < bucket.list.length; i += concurrency) {
+          if (abortRef.current) break;
+          const batch = bucket.list.slice(i, i + concurrency);
+          await Promise.all(
+            batch.map(async (p) => {
+              try {
+                await organizePhotoToFolder(
+                  token,
+                  p,
+                  subFolder.id,
+                  req.mode,
+                  req.applyPrefix,
+                  req.writeTags
+                );
+                processed++;
+              } catch (err) {
+                if (err instanceof DriveAuthError) throw err;
+                failed++;
+              } finally {
+                done++;
+              }
+            })
+          );
           setScanProgress({
             phase: 'writing-drive',
-            current: 0,
+            current: done,
             total: totalOps,
-            label: `Đang tạo thư mục "${req.folderName}"...`,
+            label: `Đang đưa ảnh vào "${bucket.name}" (${done.toLocaleString('vi-VN')}/${totalOps.toLocaleString('vi-VN')})...`,
           });
-
-          const rootFolder = await createDriveFolder(
-            token,
-            req.folderName,
-            req.placeInsideSource ? activeFolder.id : undefined
-          );
-
-          let processed = 0;
-          let failed = 0;
-          let done = 0;
-          const concurrency = 4;
-
-          for (const bucket of allBuckets) {
-            if (abortRef.current) break;
-            const subFolder = await createDriveFolder(token, bucket.name, rootFolder.id);
-            for (let i = 0; i < bucket.list.length; i += concurrency) {
-              if (abortRef.current) break;
-              const batch = bucket.list.slice(i, i + concurrency);
-              await Promise.all(
-                batch.map(async (p) => {
-                  try {
-                    await organizePhotoToFolder(
-                      token,
-                      p,
-                      subFolder.id,
-                      req.mode,
-                      req.applyPrefix,
-                      req.writeTags
-                    );
-                    processed++;
-                  } catch (err) {
-                    if (err instanceof DriveAuthError) throw err;
-                    failed++;
-                  } finally {
-                    done++;
-                  }
-                })
-              );
-              setScanProgress({
-                phase: 'writing-drive',
-                current: done,
-                total: totalOps,
-                label: `Đang đưa ảnh vào "${bucket.name}" (${done.toLocaleString('vi-VN')}/${totalOps.toLocaleString('vi-VN')})...`,
-              });
-            }
-          }
-
-          setScanProgress({ phase: 'done', current: 1, total: 1, label: 'Hoàn tất gán nhãn thư mục' });
-          setNotice({
-            type: failed > 0 ? 'error' : 'success',
-            text:
-              failed > 0
-                ? `Đã đưa ${processed} ảnh vào "${req.folderName}", có ${failed} ảnh lỗi quyền.`
-                : `Hoàn tất gán nhãn ${processed.toLocaleString('vi-VN')} ảnh vào thư mục "${req.folderName}". Link gốc giữ nguyên 100%, không xoá ảnh nào.`,
-            linkUrl: rootFolder.webViewLink,
-            linkLabel: 'Mở thư mục vừa tạo',
-          });
-        } catch (err) {
-          setScanProgress({ phase: 'idle', current: 0, total: 0, label: '' });
-          if (err instanceof DriveAuthError) {
-            handleAuthExpired(err.message);
-          } else {
-            setNotice({
-              type: 'error',
-              text: err instanceof Error ? err.message : 'Lỗi khi tạo thư mục nhãn trên Drive.',
-            });
-          }
         }
-      },
-    });
+      }
+
+      setScanProgress({ phase: 'done', current: 1, total: 1, label: 'Hoàn tất gán nhãn thư mục' });
+      setNotice({
+        type: failed > 0 ? 'error' : 'success',
+        text:
+          failed > 0
+            ? `Đã đưa ${processed} ảnh vào "${req.folderName}", có ${failed} ảnh lỗi quyền.`
+            : `Hoàn tất gán nhãn ${processed.toLocaleString('vi-VN')} ảnh vào thư mục "${req.folderName}". Link gốc giữ nguyên 100%, không xoá ảnh nào.`,
+        linkUrl: rootFolder.webViewLink,
+        linkLabel: 'Mở thư mục vừa tạo',
+      });
+    } catch (err) {
+      setScanProgress({ phase: 'idle', current: 0, total: 0, label: '' });
+      if (err instanceof DriveAuthError) {
+        handleAuthExpired(err.message);
+      } else {
+        setNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Lỗi khi tạo thư mục nhãn trên Drive.',
+        });
+      }
+    }
   };
 
   // Derived metrics & filters
@@ -1659,6 +2269,119 @@ export function Workspace({
     return ids;
   }, [tab, visibleGroups, visibleStandalone, visibleGridPhotos, photoById]);
 
+  navigablePhotoIdsRef.current = navigablePhotoIds;
+
+  const unverifiedGroups = useMemo(
+    () => groups.filter((g) => g.source !== 'ai'),
+    [groups]
+  );
+
+  const untaggedKeepPhotos = useMemo(
+    () => photos.filter((p) => p.mark === 'keep' && !p.aiAnalyzed),
+    [photos]
+  );
+
+  const gridColsClass =
+    gridDensity === 'large'
+      ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4'
+      : gridDensity === 'compact'
+        ? 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5'
+        : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5';
+
+  const openGroupInCompare = useCallback(
+    (group: SimilarityGroup) => {
+      const rawPhotos = group.photoIds
+        .map((id) => photoById.get(id))
+        .filter((p): p is DrivePhoto => Boolean(p));
+      if (rawPhotos.length === 0) return;
+      const bestPhoto =
+        (group.anchorPhotoId ? photoById.get(group.anchorPhotoId) : undefined) ||
+        pickBestPhotoInGroup(rawPhotos);
+      const sorted = [...rawPhotos].sort((a, b) => {
+        if (bestPhoto && a.id === bestPhoto.id) return -1;
+        if (bestPhoto && b.id === bestPhoto.id) return 1;
+        const simDiff = (b.similarityToBest ?? 0) - (a.similarityToBest ?? 0);
+        if (simDiff !== 0) return simDiff;
+        return (a.captureMs || 0) - (b.captureMs || 0);
+      });
+      const firstCompareId = sorted.find((p) => p.id !== bestPhoto?.id)?.id || sorted[0].id;
+      setCompareState({
+        photoId: firstCompareId,
+        referenceId: bestPhoto?.id || null,
+        scopeIds: sorted.map((p) => p.id),
+        groupId: group.id,
+      });
+    },
+    [photoById]
+  );
+
+  const handleStartGroupTriage = useCallback(() => {
+    if (sortedAndFilteredGroups.length === 0) return;
+    const firstUnreviewed = sortedAndFilteredGroups.find((g) =>
+      g.photoIds.some((id) => photoById.get(id)?.mark === 'unreviewed')
+    );
+    openGroupInCompare(firstUnreviewed || sortedAndFilteredGroups[0]);
+  }, [sortedAndFilteredGroups, photoById, openGroupInCompare]);
+
+  const activeCompareGroupIdx = useMemo(() => {
+    if (!compareState?.groupId) return -1;
+    return sortedAndFilteredGroups.findIndex((g) => g.id === compareState.groupId);
+  }, [compareState?.groupId, sortedAndFilteredGroups]);
+
+  const activeCompareGroupInfo = useMemo(() => {
+    if (activeCompareGroupIdx < 0) return null;
+    const grp = sortedAndFilteredGroups[activeCompareGroupIdx];
+    if (!grp) return null;
+    return {
+      title: grp.title,
+      index: activeCompareGroupIdx,
+      total: sortedAndFilteredGroups.length,
+    };
+  }, [activeCompareGroupIdx, sortedAndFilteredGroups]);
+
+  const handleComparePrevGroup = useCallback(() => {
+    if (activeCompareGroupIdx <= 0) return;
+    const prevGrp = sortedAndFilteredGroups[activeCompareGroupIdx - 1];
+    if (prevGrp) openGroupInCompare(prevGrp);
+  }, [activeCompareGroupIdx, sortedAndFilteredGroups, openGroupInCompare]);
+
+  const handleCompareNextGroup = useCallback(() => {
+    if (activeCompareGroupIdx < 0 || activeCompareGroupIdx >= sortedAndFilteredGroups.length - 1) {
+      return;
+    }
+    const nextGrp = sortedAndFilteredGroups[activeCompareGroupIdx + 1];
+    if (nextGrp) openGroupInCompare(nextGrp);
+  }, [activeCompareGroupIdx, sortedAndFilteredGroups, openGroupInCompare]);
+
+  const handleCompareKeepAllInGroup = useCallback(() => {
+    if (!compareState?.groupId) return;
+    const currentId = compareState.groupId;
+    const nextCandidate =
+      activeCompareGroupIdx >= 0
+        ? sortedAndFilteredGroups[activeCompareGroupIdx + 1] ||
+          sortedAndFilteredGroups[activeCompareGroupIdx - 1] ||
+          null
+        : null;
+    handleKeepAllInGroup(currentId);
+    if (nextCandidate && nextCandidate.id !== currentId) {
+      openGroupInCompare(nextCandidate);
+    } else {
+      setCompareState(null);
+    }
+  }, [
+    compareState?.groupId,
+    activeCompareGroupIdx,
+    sortedAndFilteredGroups,
+    handleKeepAllInGroup,
+    openGroupInCompare,
+  ]);
+
+  const cycleGridDensity = () => {
+    setGridDensity((prev) =>
+      prev === 'comfortable' ? 'compact' : prev === 'compact' ? 'large' : 'comfortable'
+    );
+  };
+
   const scrollToPhotoCard = useCallback((photoId: string) => {
     requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>(
@@ -1675,12 +2398,34 @@ export function Workspace({
     if (compareState || organizeOpen || downloadMode || confirmConfig || reauthNeeded) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
         return;
       }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+
+      if (shortcutsOpen) {
+        if (e.key === 'Escape') {
+          setShortcutsOpen(false);
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'Escape') {
         if (focusedPhotoId) {
@@ -1771,7 +2516,7 @@ export function Workspace({
       if ((e.key === ' ' && !isInteractiveButton) || keyLower === 'x') {
         e.preventDefault();
         const targetId = currentIdx >= 0 ? navigablePhotoIds[currentIdx] : navigablePhotoIds[0];
-        handleToggleSelect(targetId);
+        handleToggleSelect(targetId, e.shiftKey);
         scrollToPhotoCard(targetId);
         return;
       }
@@ -1828,6 +2573,8 @@ export function Workspace({
     downloadMode,
     confirmConfig,
     reauthNeeded,
+    shortcutsOpen,
+    undoStack.length,
     focusedPhotoId,
     selectedIds.size,
     navigablePhotoIds,
@@ -1839,6 +2586,7 @@ export function Workspace({
     handleToggleSelect,
     handleMark,
     handleKeepOnlyInGroup,
+    handleUndo,
     scrollToPhotoCard,
   ]);
 
@@ -1861,46 +2609,58 @@ export function Workspace({
               <button
                 type="button"
                 onClick={() => setTab('groups')}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-baseline gap-1.5 ${
                   tab === 'groups'
                     ? 'text-[#F2B705] font-medium'
                     : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                 }`}
               >
-                Nhóm tương đồng
+                <span>Nhóm tương đồng</span>
+                <span className="font-mono tabular-nums text-[11px] opacity-70">
+                  {groups.length}
+                </span>
               </button>
               <button
                 type="button"
                 onClick={() => setTab('all')}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-baseline gap-1.5 ${
                   tab === 'all'
                     ? 'text-[#F2B705] font-medium'
                     : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                 }`}
               >
-                Tất cả ảnh
+                <span>Tất cả ảnh</span>
+                <span className="font-mono tabular-nums text-[11px] opacity-70">
+                  {stats.total.toLocaleString('vi-VN')}
+                </span>
               </button>
               <button
                 type="button"
                 onClick={() => setTab('keep')}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-baseline gap-1.5 ${
                   tab === 'keep'
                     ? 'text-[#34D399] font-medium'
                     : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                 }`}
               >
-                Giữ lại
+                <span>Giữ lại</span>
+                <span className="font-mono tabular-nums text-[11px] opacity-70">
+                  {stats.keep.toLocaleString('vi-VN')}
+                </span>
               </button>
               <button
                 type="button"
                 onClick={() => setTab('flagged')}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-baseline gap-1.5 ${
                   tab === 'flagged'
                     ? 'text-[#F2B705] font-medium'
                     : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                 }`}
               >
-                Đã lọc trùng
+                <span>Đã lọc trùng</span>
+                <span className="font-mono tabular-nums text-[11px] opacity-70">
+                  {(stats.duplicate + stats.blurry).toLocaleString('vi-VN')}
+                </span>
               </button>
             </>
           ) : (
@@ -1952,7 +2712,11 @@ export function Workspace({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-[1380px] mx-auto px-5 md:px-8 py-8 flex flex-col gap-6">
+      <main
+        className={`flex-1 w-full max-w-[1380px] mx-auto px-5 md:px-8 py-8 flex flex-col gap-6 ${
+          selectedIds.size > 0 ? 'pb-28' : ''
+        }`}
+      >
         {!activeFolder ? (
           /* ===================== FOLDER PICKER VIEW ===================== */
           <div className="flex flex-col gap-7 max-w-4xl mx-auto w-full pt-4 animate-fp-fade">
@@ -2055,8 +2819,13 @@ export function Workspace({
                     value={folderUrlInput}
                     onChange={(e) => setFolderUrlInput(e.target.value)}
                     placeholder="https://drive.google.com/drive/folders/..."
-                    className="w-full h-11 pl-10 pr-4 rounded-lg bg-[#14161A] border border-[#2C313C] text-sm text-[#F4F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#F2B705]"
+                    className="w-full h-11 pl-10 pr-24 rounded-lg bg-[#14161A] border border-[#2C313C] text-sm text-[#F4F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#F2B705]"
                   />
+                  {folderUrlInput.trim() && extractFolderId(folderUrlInput) && (
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-medium text-[#34D399] pointer-events-none">
+                      Link hợp lệ
+                    </span>
+                  )}
                 </div>
                 <button
                   type="submit"
@@ -2232,14 +3001,85 @@ export function Workspace({
                   </div>
                 </div>
 
-                {/* Ultra-minimal Toolbar: 1 button to process -> preview & save when done */}
+                {/* Streamlined Toolbar */}
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {undoStack.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleUndo}
+                      title="Hoàn tác thao tác gần nhất (Ctrl+Z)"
+                      className="h-9 px-3 rounded-md text-xs font-medium bg-[#151820] border border-[#2B303D] text-[#D4D7DE] hover:border-[#F2B705] hover:text-[#F4F4F6] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      Hoàn tác
+                    </button>
+                  )}
+
+                  {sortedAndFilteredGroups.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={handleStartGroupTriage}
+                      title="Duyệt liên tục từng nhóm trùng trong chế độ so sánh lớn"
+                      className="h-9 px-3 rounded-md text-xs font-medium bg-[#151820] border border-[#2B303D] text-[#E5E7EB] hover:border-[#F2B705] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-45 transition-colors"
+                    >
+                      <Play className="w-3.5 h-3.5 text-[#F2B705]" />
+                      Soi từng nhóm
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setSmartToolsOpen((v) => !v)}
+                    aria-expanded={smartToolsOpen}
+                    className={`h-9 px-3 rounded-md text-xs font-medium border inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                      smartToolsOpen
+                        ? 'bg-[#F2B705]/15 border-[#F2B705]/60 text-[#F2B705]'
+                        : 'bg-[#151820] border-[#2B303D] text-[#D4D7DE] hover:border-[#4B5563]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    Công cụ
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={cycleGridDensity}
+                    title={`Đổi kích thước lưới ảnh (hiện tại: ${
+                      gridDensity === 'compact'
+                        ? 'Gọn'
+                        : gridDensity === 'large'
+                          ? 'Lớn'
+                          : 'Vừa'
+                    })`}
+                    className="h-9 px-2.5 rounded-md text-xs font-medium bg-[#151820] border border-[#2B303D] text-[#A1A7B3] hover:text-[#F4F4F6] hover:border-[#4B5563] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">
+                      {gridDensity === 'compact'
+                        ? 'Gọn'
+                        : gridDensity === 'large'
+                          ? 'Lớn'
+                          : 'Vừa'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShortcutsOpen(true)}
+                    title="Xem bảng phím tắt (?)"
+                    aria-label="Xem bảng phím tắt"
+                    className="h-9 w-9 rounded-md bg-[#151820] border border-[#2B303D] text-[#A1A7B3] hover:text-[#F4F4F6] hover:border-[#4B5563] inline-flex items-center justify-center cursor-pointer transition-colors"
+                  >
+                    <Keyboard className="w-4 h-4" />
+                  </button>
+
                   {hashedCount < stats.total ? (
                     <button
                       type="button"
                       disabled={isBusy || photos.length === 0}
                       onClick={handleRunLocalScan}
-                      className="h-10 px-5 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
+                      className="h-9 px-4 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
                     >
                       {scanProgress.phase === 'hashing' ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
@@ -2256,7 +3096,7 @@ export function Workspace({
                         type="button"
                         disabled={(selectedIds.size === 0 && stats.keep === 0) || isBusy}
                         onClick={() => setDownloadMode('selected')}
-                        className="h-9 px-4 rounded-md text-xs font-semibold bg-[#3B82F6] text-white hover:bg-[#2563EB] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                        className="h-9 px-3.5 rounded-md text-xs font-semibold bg-[#3B82F6] text-white hover:bg-[#2563EB] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                       >
                         <Download className="w-3.5 h-3.5" />
                         Tải ảnh OK ({(selectedIds.size > 0 ? selectedIds.size : stats.keep).toLocaleString('vi-VN')})
@@ -2267,7 +3107,7 @@ export function Workspace({
                           type="button"
                           disabled={(selectedIds.size === 0 && stats.keep === 0) || isBusy}
                           onClick={handleCopyLocalToFolder}
-                          className="h-9 px-4 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                          className="h-9 px-3.5 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                         >
                           <FolderPlus className="w-3.5 h-3.5" />
                           Chép ra thư mục mới
@@ -2280,7 +3120,7 @@ export function Workspace({
                             isBusy
                           }
                           onClick={() => setOrganizeOpen(true)}
-                          className="h-9 px-4 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                          className="h-9 px-3.5 rounded-md text-xs font-semibold bg-[#F2B705] text-[#0C0D10] hover:bg-[#F5C736] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                         >
                           <FolderPlus className="w-3.5 h-3.5" />
                           Lưu thư mục Drive
@@ -2295,10 +3135,10 @@ export function Workspace({
               <div className="flex md:hidden items-center gap-1 p-1 bg-[#14161A] rounded-lg overflow-x-auto">
                 {(
                   [
-                    ['groups', 'Nhóm'],
-                    ['all', 'Tất cả'],
-                    ['keep', 'Giữ lại'],
-                    ['flagged', 'Trùng/Mờ'],
+                    ['groups', `Nhóm (${groups.length})`],
+                    ['all', `Tất cả (${stats.total})`],
+                    ['keep', `Giữ (${stats.keep})`],
+                    ['flagged', `Trùng/Mờ (${stats.duplicate + stats.blurry})`],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -2370,6 +3210,16 @@ export function Workspace({
                     <span>{notice.text}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {notice.showUndo && undoStack.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleUndo}
+                        className="h-7 px-2.5 rounded bg-[#1E232E] hover:bg-[#2A303E] border border-[#363E4F] text-[#F4F4F6] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Undo2 className="w-3 h-3" />
+                        Hoàn tác
+                      </button>
+                    )}
                     {notice.showQuickActions && stats.keep > 0 && (
                       <>
                         <button
@@ -2427,69 +3277,6 @@ export function Workspace({
                 </div>
               )}
             </div>
-
-            {/* Contextual selection bar: ONLY appears when user checks at least 1 photo */}
-            {selectedIds.size > 0 && (
-              <div className="rounded-lg bg-[#111827] border border-[#3B82F6]/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs animate-fp-fade">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-[#93C5FD]">
-                    Đã chọn {selectedIds.size.toLocaleString('vi-VN')} ảnh
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleClearSelection}
-                    className="px-2 py-1 rounded text-[#9CA3AF] hover:text-[#F4F4F6] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Square className="w-3.5 h-3.5" />
-                    Bỏ chọn
-                  </button>
-                </div>
-
-                <form
-                  onSubmit={handleAssignLabelToSelected}
-                  className="flex flex-wrap items-center gap-2"
-                >
-                  <div className="relative">
-                    <Folder className="w-3.5 h-3.5 text-[#60A5FA] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={labelDraft}
-                      onChange={(e) => setLabelDraft(e.target.value)}
-                      placeholder="Tên nhãn thư mục..."
-                      className="h-8 w-48 pl-8 pr-2.5 rounded bg-[#0E1013] border border-[#2C313C] text-xs text-[#F4F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#F2B705]"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={!labelDraft.trim()}
-                    className="h-8 px-3 rounded bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 text-white font-medium cursor-pointer whitespace-nowrap"
-                  >
-                    Gán nhãn
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleMarkSelected('keep')}
-                    className="h-8 px-2.5 rounded bg-[#10B981]/15 text-[#34D399] hover:bg-[#10B981]/25 cursor-pointer"
-                  >
-                    Giữ
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleMarkSelected('duplicate')}
-                    className="h-8 px-2.5 rounded bg-[#F2B705]/15 text-[#F2B705] hover:bg-[#F2B705]/25 cursor-pointer"
-                  >
-                    Trùng
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleMarkSelected('blurry')}
-                    className="h-8 px-2.5 rounded bg-[#F43F5E]/15 text-[#FB7185] hover:bg-[#F43F5E]/25 cursor-pointer"
-                  >
-                    Mờ
-                  </button>
-                </form>
-              </div>
-            )}
 
             {/* Search, Filter & Sort bar (visible in BOTH Groups and Grid views!) */}
             {photos.length > 0 && (
@@ -2656,34 +3443,51 @@ export function Workspace({
                   </div>
                 )}
 
-                <p className="text-[11px] text-[#6B7280] flex flex-wrap items-center gap-x-3 gap-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7C8494]">
                   <span>
-                    Phím tắt: <kbd className="font-mono text-[#A1A7B3]">← → ↑ ↓</kbd> di chuyển
+                    Giữ <kbd className="font-mono text-[#A1A7B3]">Shift</kbd> + nhấp ô vuông để chọn nhanh cả dải · Nhấn{' '}
+                    <button
+                      type="button"
+                      onClick={() => setShortcutsOpen(true)}
+                      className="font-mono text-[#D4D7DE] hover:text-[#F2B705] underline cursor-pointer"
+                    >
+                      ?
+                    </button>{' '}
+                    xem phím tắt
                   </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">Space</kbd> /{' '}
-                    <kbd className="font-mono text-[#A1A7B3]">X</kbd> chọn
-                  </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">Enter</kbd> so sánh
-                  </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">P</kbd> giữ
-                  </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">D</kbd> trùng
-                  </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">B</kbd> mờ
-                  </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">G</kbd> giữ duy nhất nhóm
-                  </span>
-                  <span>
-                    <kbd className="font-mono text-[#A1A7B3]">Esc</kbd> bỏ chọn
-                  </span>
-                </p>
+                  {navigablePhotoIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleSelectAllVisible}
+                      className="text-[#93C5FD] hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      Chọn tất cả đang hiển thị ({navigablePhotoIds.length.toLocaleString('vi-VN')})
+                    </button>
+                  )}
+                </div>
               </div>
+            )}
+
+            {/* Collapsible Smart Tools Panel */}
+            {photos.length > 0 && (
+              <SmartToolsPanel
+                open={smartToolsOpen}
+                hasFeatures={hasFeatures}
+                isBusy={isBusy}
+                sensitivity={sensitivity}
+                burstWindowSec={burstWindowSec}
+                dimFlagged={dimFlagged}
+                unverifiedGroupsCount={unverifiedGroups.length}
+                untaggedKeepCount={untaggedKeepPhotos.length}
+                totalPhotos={photos.length}
+                onChangeSensitivity={handleChangeSensitivity}
+                onToggleDimFlagged={() => setDimFlagged((v) => !v)}
+                onAutoSessionLabels={handleAutoSessionLabels}
+                onAutoPickAllGroups={handleAutoPickAllGroups}
+                onVerifyRemainingGroups={() => void handleAiVerifyGroups(unverifiedGroups)}
+                onAiTagKeptPhotos={() => void handleRunAiTagging(untaggedKeepPhotos)}
+                onExportCsv={handleExportCsv}
+              />
             )}
 
             {/* Empty folder state */}
@@ -2782,19 +3586,31 @@ export function Workspace({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          {group.source !== 'ai' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleAiVerifyGroups([group])}
+                              className="h-8 px-2.5 rounded text-xs font-medium bg-[#171A20] border border-[#262930] text-[#FDE68A] hover:border-[#F2B705] disabled:opacity-45 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                              title="Dùng Gemini AI kiểm tra lại chủ thể, bối cảnh & độ nét nhóm này"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 text-[#F2B705]" />
+                              AI đối chiếu
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() =>
-                              setCompareState({
-                                photoId:
-                                  groupPhotos.find((p) => p.id !== bestPhoto?.id)?.id ||
-                                  groupPhotos[0].id,
-                                referenceId: bestPhoto?.id || null,
-                                scopeIds: groupPhotos.map((p) => p.id),
-                                groupId: group.id,
-                              })
-                            }
-                            className="h-8 px-3 rounded text-xs font-medium bg-[#171A20] border border-[#262930] text-[#D4D7DE] hover:border-[#F2B705] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            onClick={() => handleKeepAllInGroup(group.id)}
+                            className="h-8 px-2.5 rounded text-xs font-medium bg-[#171A20] border border-[#262930] text-[#9CA3AF] hover:text-[#F4F4F6] hover:border-[#4B5563] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                            title="Gỡ gom trùng và giữ toàn bộ ảnh trong nhóm này"
+                          >
+                            <CheckCheck className="w-3.5 h-3.5" />
+                            Giữ cả nhóm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openGroupInCompare(group)}
+                            className="h-8 px-3 rounded text-xs font-medium bg-[#171A20] border border-[#262930] text-[#D4D7DE] hover:border-[#F2B705] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                           >
                             <Columns2 className="w-3.5 h-3.5" />
                             So sánh cạnh nhau
@@ -2802,7 +3618,7 @@ export function Workspace({
                           <button
                             type="button"
                             onClick={() => handleApplyGroupSuggestion(group)}
-                            className="h-8 px-3 rounded text-xs font-medium bg-[#10B981]/15 text-[#34D399] hover:bg-[#10B981]/25 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            className="h-8 px-3 rounded text-xs font-medium bg-[#10B981]/15 text-[#34D399] hover:bg-[#10B981]/25 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                           >
                             <Check className="w-3.5 h-3.5" />
                             Chốt ảnh OK nhất
@@ -2810,7 +3626,7 @@ export function Workspace({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
+                      <div className={`grid ${gridColsClass}`}>
                         {groupPhotos.map((p) => {
                           const maxGroupBytes = Math.max(...groupPhotos.map((gp) => gp.size || 0));
                           return (
@@ -2821,29 +3637,31 @@ export function Workspace({
                               maxGroupBytes={maxGroupBytes}
                               selected={selectedIds.has(p.id)}
                               onToggleSelect={handleToggleSelect}
-                            isBestSuggestion={
-                              p.id === bestPhoto?.id && bestPhoto?.sharpnessScore !== undefined
-                            }
-                            onMark={handleMark}
-                            onKeepOnlyInGroup={(pid) => handleKeepOnlyInGroup(group.id, pid)}
-                            onCompareWithAnchor={(pid, anchorId) =>
-                              setCompareState({
-                                photoId: pid,
-                                referenceId: anchorId,
-                                scopeIds: groupPhotos.map((gp) => gp.id),
-                                groupId: group.id,
-                              })
-                            }
-                            onOpenCompare={(pid) =>
-                              setCompareState({
-                                photoId: pid,
-                                referenceId: bestPhoto?.id || null,
-                                scopeIds: groupPhotos.map((gp) => gp.id),
-                                groupId: group.id,
-                              })
-                            }
-                            focused={focusedPhotoId === p.id}
-                          />
+                              isBestSuggestion={
+                                p.id === bestPhoto?.id && bestPhoto?.sharpnessScore !== undefined
+                              }
+                              onMark={handleMark}
+                              onKeepOnlyInGroup={(pid) => handleKeepOnlyInGroup(group.id, pid)}
+                              onCompareWithAnchor={(pid, anchorId) =>
+                                setCompareState({
+                                  photoId: pid,
+                                  referenceId: anchorId,
+                                  scopeIds: groupPhotos.map((gp) => gp.id),
+                                  groupId: group.id,
+                                })
+                              }
+                              onOpenCompare={(pid) =>
+                                setCompareState({
+                                  photoId: pid,
+                                  referenceId: bestPhoto?.id || null,
+                                  scopeIds: groupPhotos.map((gp) => gp.id),
+                                  groupId: group.id,
+                                })
+                              }
+                              focused={focusedPhotoId === p.id}
+                              compact={gridDensity === 'compact'}
+                              dimFlagged={dimFlagged}
+                            />
                           );
                         })}
                       </div>
@@ -2892,7 +3710,7 @@ export function Workspace({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
+                    <div className={`grid ${gridColsClass}`}>
                       {visibleStandalone.map((p) => (
                         <PhotoCard
                           key={p.id}
@@ -2910,6 +3728,8 @@ export function Workspace({
                             });
                           }}
                           focused={focusedPhotoId === p.id}
+                          compact={gridDensity === 'compact'}
+                          dimFlagged={dimFlagged}
                         />
                       ))}
                     </div>
@@ -2942,7 +3762,7 @@ export function Workspace({
                   </div>
                 ) : (
                   <div className="flex flex-col gap-6">
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
+                    <div className={`grid ${gridColsClass}`}>
                       {visibleGridPhotos.map((p) => (
                         <PhotoCard
                           key={p.id}
@@ -2972,6 +3792,8 @@ export function Workspace({
                             });
                           }}
                           focused={focusedPhotoId === p.id}
+                          compact={gridDensity === 'compact'}
+                          dimFlagged={dimFlagged}
                         />
                       ))}
                     </div>
@@ -3035,6 +3857,26 @@ export function Workspace({
         </div>
       )}
 
+      {/* Floating Bulk Selection Bar */}
+      {activeFolder && (
+        <FloatingSelectionBar
+          selectedCount={selectedIds.size}
+          visibleCount={navigablePhotoIds.length}
+          existingLabels={customLabelSummaries.map((lb) => lb.label)}
+          labelDraft={labelDraft}
+          isBusy={isBusy}
+          onChangeLabelDraft={setLabelDraft}
+          onAssignLabel={handleAssignLabelToSelected}
+          onMarkSelected={handleMarkSelected}
+          onSelectAllVisible={handleSelectAllVisible}
+          onClearSelection={handleClearSelection}
+          onDownloadSelected={() => setDownloadMode('selected')}
+          onAiTagSelected={() =>
+            void handleRunAiTagging(photos.filter((p) => selectedIds.has(p.id)))
+          }
+        />
+      )}
+
       {/* Modals */}
       {compareState && (
         <CompareModal
@@ -3044,6 +3886,16 @@ export function Workspace({
           activeId={compareState.photoId}
           referenceId={compareState.referenceId}
           token={token}
+          autoAdvance={autoAdvance}
+          onToggleAutoAdvance={() => setAutoAdvance((v) => !v)}
+          groupInfo={activeCompareGroupInfo}
+          onPrevGroup={activeCompareGroupIdx > 0 ? handleComparePrevGroup : undefined}
+          onNextGroup={
+            activeCompareGroupIdx >= 0 && activeCompareGroupIdx < sortedAndFilteredGroups.length - 1
+              ? handleCompareNextGroup
+              : undefined
+          }
+          onKeepAllInGroup={compareState.groupId ? handleCompareKeepAllInGroup : undefined}
           onClose={() => setCompareState(null)}
           onSelectPhoto={(id) => setCompareState((prev) => (prev ? { ...prev, photoId: id } : null))}
           onMark={handleMark}
@@ -3098,6 +3950,8 @@ export function Workspace({
           onConfirm={handleDownloadConfirm}
         />
       )}
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <ConfirmDialog config={confirmConfig} onCancel={() => setConfirmConfig(null)} />
     </div>

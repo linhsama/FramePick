@@ -7,7 +7,7 @@ interface PhotoCardProps {
   photo: DrivePhoto;
   token: string | null;
   selected?: boolean;
-  onToggleSelect?: (photoId: string) => void;
+  onToggleSelect?: (photoId: string, shiftKey?: boolean) => void;
   onMark: (photoId: string, mark: MarkStatus) => void;
   onOpenCompare: (photoId: string) => void;
   onCompareWithAnchor?: (photoId: string, anchorId: string) => void;
@@ -15,6 +15,8 @@ interface PhotoCardProps {
   isBestSuggestion?: boolean;
   maxGroupBytes?: number;
   focused?: boolean;
+  compact?: boolean;
+  dimFlagged?: boolean;
 }
 
 export function PhotoCard({
@@ -29,6 +31,8 @@ export function PhotoCard({
   isBestSuggestion,
   maxGroupBytes = 0,
   focused = false,
+  compact = false,
+  dimFlagged = true,
 }: PhotoCardProps) {
   const [fallbackLevel, setFallbackLevel] = useState<0 | 1 | 2>(0);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -56,12 +60,18 @@ export function PhotoCard({
     : selected
       ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]/60'
       : photo.mark === 'keep'
-        ? 'border-[#10B981]'
+        ? 'border-[#10B981]/80'
         : photo.mark === 'duplicate'
-          ? 'border-[#F2B705]/70'
+          ? 'border-[#F2B705]/45'
           : photo.mark === 'blurry'
-            ? 'border-[#F43F5E]/70'
+            ? 'border-[#F43F5E]/55'
             : 'border-[#262930] hover:border-[#3F4552]';
+
+  const isFlagged = photo.mark === 'duplicate' || photo.mark === 'blurry';
+  const dimClass =
+    dimFlagged && isFlagged && !focused && !selected
+      ? 'opacity-75 hover:opacity-100'
+      : 'opacity-100';
 
   const statusMeta =
     photo.mark === 'keep'
@@ -72,27 +82,38 @@ export function PhotoCard({
           ? { label: 'Mờ / Lỗi', color: 'text-[#FB7185]', icon: AlertTriangle }
           : null;
 
-  // Transparent composite score explaining why #1 won inside a burst
   const hasQuality = photo.sharpnessScore !== undefined;
   const totalScore = hasQuality
-    ? Math.max(1, Math.min(10, Math.round(computeBurstQualityScore(photo, maxGroupBytes || photo.size) * 10) / 10))
+    ? Math.max(
+        1,
+        Math.min(10, Math.round(computeBurstQualityScore(photo, maxGroupBytes || photo.size) * 10) / 10)
+      )
     : null;
 
   const metricParts: string[] = [];
   if (totalScore !== null) metricParts.push(`Điểm ${totalScore.toFixed(1)}`);
   if (photo.sharpnessScore !== undefined) metricParts.push(`Nét ${photo.sharpnessScore.toFixed(1)}`);
-  if (photo.exposureNote) metricParts.push(photo.exposureNote);
+  if (photo.exposureNote && !compact) metricParts.push(photo.exposureNote);
+
+  const visibleTags = photo.tags.slice(0, 3);
 
   return (
     <article
       data-photo-id={photo.id}
-      className={`group rounded-lg bg-[#14161A] border transition-colors overflow-hidden flex flex-col ${borderClass}`}
+      className={`group rounded-lg bg-[#14161A] border transition-all duration-150 overflow-hidden flex flex-col ${borderClass} ${dimClass}`}
     >
       {/* Thumbnail container */}
       <div className="relative aspect-[4/3] w-full bg-[#0E1013] overflow-hidden">
         <button
           type="button"
-          onClick={() => onOpenCompare(photo.id)}
+          onClick={(e) => {
+            if (e.shiftKey && onToggleSelect) {
+              e.preventDefault();
+              onToggleSelect(photo.id, true);
+              return;
+            }
+            onOpenCompare(photo.id);
+          }}
           className="w-full h-full block text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#F2B705]"
         >
           {imgSrc ? (
@@ -105,7 +126,7 @@ export function PhotoCard({
                 referrerPolicy="no-referrer"
                 onLoad={() => setImgLoaded(true)}
                 onError={handleImgError}
-                className={`w-full h-full object-cover transition-all duration-300 group-hover:scale-[1.03] ${
+                className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03] ${
                   imgLoaded ? 'opacity-100' : 'opacity-0'
                 }`}
               />
@@ -118,20 +139,21 @@ export function PhotoCard({
           )}
         </button>
 
-        {/* Selection checkbox */}
+        {/* Selection checkbox (supports Shift+Click range selection) */}
         {onToggleSelect && (
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onToggleSelect(photo.id);
+              onToggleSelect(photo.id, e.shiftKey);
             }}
+            title="Chọn ảnh (Giữ Shift + Click để chọn cả khoảng)"
             aria-label={selected ? `Bỏ chọn ${photo.name}` : `Chọn ${photo.name}`}
             aria-pressed={selected}
             className={`absolute top-2 left-2 z-10 w-6 h-6 rounded flex items-center justify-center border transition-colors cursor-pointer ${
               selected
                 ? 'bg-[#3B82F6] border-[#3B82F6] text-white'
-                : 'bg-black/55 border-white/40 text-transparent hover:border-white group-hover:bg-black/70'
+                : 'bg-black/55 border-white/40 text-transparent hover:border-white group-hover:bg-black/75'
             }`}
           >
             <Check className="w-3.5 h-3.5" />
@@ -139,7 +161,7 @@ export function PhotoCard({
         )}
 
         {/* Scrim overlay strictly for readable bottom indicators */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/80 via-black/35 to-transparent" />
 
         <div className="pointer-events-none absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-2 text-[11px]">
           <span
@@ -169,25 +191,35 @@ export function PhotoCard({
       </div>
 
       {/* Unboxed clean metadata & minimal actions */}
-      <div className="p-3 flex flex-col gap-1.5 flex-1">
+      <div className={`${compact ? 'p-2 gap-1' : 'p-3 gap-1.5'} flex flex-col flex-1`}>
         <div className="flex items-start justify-between gap-2">
           <h3
             title={photo.name}
-            className="text-[13px] font-medium text-[#F4F4F6] truncate leading-snug"
+            className={`${compact ? 'text-[12px]' : 'text-[13px]'} font-medium text-[#F4F4F6] truncate leading-snug`}
           >
             {photo.name}
           </h3>
           {statusMeta && (
-            <span className={`inline-flex items-center gap-1 text-[11px] font-medium shrink-0 ${statusMeta.color}`}>
+            <span
+              className={`inline-flex items-center gap-1 text-[11px] font-medium shrink-0 ${statusMeta.color}`}
+              title={statusMeta.label}
+            >
               <statusMeta.icon className="w-3 h-3" />
             </span>
           )}
         </div>
 
-        {/* Transparent quality breakdown so user sees WHY #1 won */}
+        {/* Transparent quality breakdown */}
         <div className="text-[11px] text-[#A1A7B3] font-mono tabular-nums truncate">
           {metricParts.length > 0 ? metricParts.join(' · ') : photo.captureLabel}
         </div>
+
+        {/* Unboxed inline tags when present (zero-pill discipline) */}
+        {!compact && visibleTags.length > 0 && (
+          <div className="text-[11px] text-[#7C8494] truncate" title={photo.tags.join(' · ')}>
+            {visibleTags.join(' · ')}
+          </div>
+        )}
 
         {/* Explicit duplicate relationship link (only on duplicates) */}
         {photo.duplicateOfId && photo.duplicateOfName && (
@@ -217,7 +249,7 @@ export function PhotoCard({
           </div>
         )}
 
-        {/* Decluttered action row: 1 button in burst group, 2 buttons for standalone */}
+        {/* Action row: 1-click keeper in burst group, 3 compact toggles in grid */}
         <div className="mt-auto pt-2 border-t border-[#22252C]">
           {onKeepOnlyInGroup ? (
             <button
@@ -233,30 +265,44 @@ export function PhotoCard({
               {photo.mark === 'keep' ? 'Đang giữ tấm này' : 'Chọn tấm này'}
             </button>
           ) : (
-            <div className="grid grid-cols-2 gap-1">
+            <div className="grid grid-cols-3 gap-1">
               <button
                 type="button"
                 onClick={() => onMark(photo.id, photo.mark === 'keep' ? 'unreviewed' : 'keep')}
-                className={`py-1.5 rounded text-[11px] font-medium transition-all active:scale-[0.97] cursor-pointer flex items-center justify-center gap-1 ${
+                className={`py-1.5 rounded text-[11px] font-medium transition-all active:scale-[0.97] cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
                   photo.mark === 'keep'
                     ? 'bg-[#10B981]/20 text-[#34D399]'
                     : 'text-[#9CA3AF] hover:bg-[#1E2128] hover:text-[#F4F4F6]'
                 }`}
               >
-                <Check className="w-3 h-3" />
-                Giữ
+                <Check className="w-3 h-3 shrink-0" />
+                {!compact && 'Giữ'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onMark(photo.id, photo.mark === 'duplicate' ? 'unreviewed' : 'duplicate')
+                }
+                className={`py-1.5 rounded text-[11px] font-medium transition-all active:scale-[0.97] cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+                  photo.mark === 'duplicate'
+                    ? 'bg-[#F2B705]/20 text-[#F2B705]'
+                    : 'text-[#9CA3AF] hover:bg-[#1E2128] hover:text-[#F4F4F6]'
+                }`}
+              >
+                <Copy className="w-3 h-3 shrink-0" />
+                {!compact && 'Trùng'}
               </button>
               <button
                 type="button"
                 onClick={() => onMark(photo.id, photo.mark === 'blurry' ? 'unreviewed' : 'blurry')}
-                className={`py-1.5 rounded text-[11px] font-medium transition-all active:scale-[0.97] cursor-pointer flex items-center justify-center gap-1 ${
+                className={`py-1.5 rounded text-[11px] font-medium transition-all active:scale-[0.97] cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
                   photo.mark === 'blurry'
                     ? 'bg-[#F43F5E]/20 text-[#FB7185]'
                     : 'text-[#9CA3AF] hover:bg-[#1E2128] hover:text-[#F4F4F6]'
                 }`}
               >
-                <AlertTriangle className="w-3 h-3" />
-                Mờ
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                {!compact && 'Mờ'}
               </button>
             </div>
           )}

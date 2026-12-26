@@ -58,6 +58,15 @@ function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } | n
   };
 }
 
+function parseJsonSafely(rawText: string | undefined): Record<string, unknown> {
+  const cleaned = (rawText || '{}')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned || '{}') as Record<string, unknown>;
+}
+
 function extractDriveError(err: unknown): { status: number; message: string; fatal?: boolean } {
   if (err && typeof err === 'object') {
     const e = err as { status?: number; message?: string };
@@ -466,8 +475,7 @@ app.post('/api/ai/analyze-group', async (req: Request, res: Response) => {
       })
     );
 
-    const raw = result.output_text?.trim() || '{}';
-    const parsed = JSON.parse(raw);
+    const parsed = parseJsonSafely(result.output_text);
     res.json(parsed);
   } catch (err) {
     console.error('AI analyze-group error:', err);
@@ -543,8 +551,7 @@ app.post('/api/ai/tag-photos', async (req: Request, res: Response) => {
       })
     );
 
-    const raw = result.output_text?.trim() || '{}';
-    const parsed = JSON.parse(raw);
+    const parsed = parseJsonSafely(result.output_text);
     res.json(parsed);
   } catch (err) {
     console.error('AI tag-photos error:', err);

@@ -114,6 +114,10 @@ export type OrganizeMode = 'shortcut' | 'copy';
 
 export type ScanMode = 'local' | 'ai-groups' | 'ai-all';
 
+export type SensitivityPreset = 'strict' | 'balanced' | 'relaxed';
+
+export type GridDensity = 'comfortable' | 'compact' | 'large';
+
 export interface ConfirmActionConfig {
   title: string;
   description: string;

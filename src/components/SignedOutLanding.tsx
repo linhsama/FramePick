@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, FolderOpen, HardDrive, Images, Layers, ShieldCheck, Tag } from 'lucide-react';
+import {
+  Camera,
+  FolderOpen,
+  HardDrive,
+  Images,
+  Layers,
+  ShieldCheck,
+  Tag,
+  Upload,
+} from 'lucide-react';
+import { readDroppedFiles } from '../lib/local';
 
 interface SignedOutLandingProps {
   onSignIn: () => void;
@@ -15,6 +25,9 @@ export function SignedOutLanding({
   notice,
 }: SignedOutLandingProps) {
   const [imageError, setImageError] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [dropNotice, setDropNotice] = useState<string | null>(null);
+  const dragDepthRef = useRef(0);
   const localInputRef = useRef<HTMLInputElement>(null);
   const localFilesInputRef = useRef<HTMLInputElement>(null);
 
@@ -27,8 +40,73 @@ export function SignedOutLanding({
     }
   }, [onPickLocalFiles]);
 
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onPickLocalFiles) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    if (!isDragging) setIsDragging(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onPickLocalFiles) return;
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onPickLocalFiles) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onPickLocalFiles) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    setDropNotice(null);
+
+    if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+      try {
+        const { files } = await readDroppedFiles(e.dataTransfer.items);
+        if (files.length > 0) {
+          onPickLocalFiles(files);
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onPickLocalFiles(Array.from(e.dataTransfer.files));
+    } else {
+      setDropNotice('Không tìm thấy tệp ảnh hợp lệ trong mục vừa thả.');
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-[#0C0D10] text-[#F4F4F6] flex flex-col">
+    <div
+      className="min-h-screen bg-[#0C0D10] text-[#F4F4F6] flex flex-col relative"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Full-viewport drag overlay */}
+      {isDragging && (
+        <div className="fixed inset-0 z-50 bg-[#0C0D10]/90 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none animate-fp-backdrop">
+          <div className="max-w-md w-full rounded-2xl border-2 border-dashed border-[#F2B705] bg-[#14161B] p-10 text-center flex flex-col items-center gap-3">
+            <Upload className="w-9 h-9 text-[#F2B705]" />
+            <p className="font-display text-lg font-semibold text-[#F4F4F6]">
+              Thả thư mục ảnh vào đây để tự lọc ngay
+            </p>
+            <p className="text-xs text-[#9CA3AF]">
+              Xử lý trực tiếp trên trình duyệt · Không tải lên mạng · Không xoá ảnh gốc
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Top Bar Contract: 3 zones, 1-line */}
       <header className="w-full max-w-[1280px] mx-auto px-6 md:px-10 h-16 flex items-center justify-between gap-8 border-b border-[#1E2127]">
         <a
@@ -75,9 +153,9 @@ export function SignedOutLanding({
               1-Click gom ảnh chụp trùng, chọn tấm OK nhất và giữ nguyên ảnh gốc
             </h1>
             <p className="text-base leading-relaxed text-[#A1A7B3] max-w-[60ch]">
-              Mở thẳng thư mục ảnh trên máy tính (không cần đăng nhập) hoặc dán link Google Drive.
-              FramePick tự động gom loạt ảnh chụp liên tiếp, chấm độ nét & ánh sáng, giữ lại tấm
-              đẹp nhất rồi cho bạn xem trước và lưu sang thư mục riêng.
+              Kéo thả thẳng thư mục ảnh trên máy vào đây (không cần đăng nhập) hoặc kết nối Google
+              Drive. FramePick tự động gom loạt ảnh chụp liên tiếp, chấm độ nét & ánh sáng, soi đối
+              chiếu 2 ảnh đồng bộ và xuất thư mục lọc gọn gàng.
             </p>
 
             <div className="flex flex-col items-start gap-3 pt-2">
@@ -149,7 +227,7 @@ export function SignedOutLanding({
                     <button
                       type="button"
                       onClick={() => localInputRef.current?.click()}
-                      className="h-10 px-4 rounded-md border border-[#3A3F4B] bg-[#14161A] hover:border-[#F2B705] hover:text-[#F2B705] text-sm font-medium text-[#F4F4F6] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      className="h-11 px-4 rounded-md border border-[#3A3F4B] bg-[#14161A] hover:border-[#F2B705] hover:text-[#F2B705] text-sm font-medium text-[#F4F4F6] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <HardDrive className="w-4 h-4" />
                       Mở thư mục trên máy tính
@@ -157,7 +235,7 @@ export function SignedOutLanding({
                     <button
                       type="button"
                       onClick={() => localFilesInputRef.current?.click()}
-                      className="h-10 px-3.5 rounded-md border border-[#2C313C] bg-[#121418] hover:border-[#9CA3AF] text-xs font-medium text-[#C7CBD4] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                      className="h-11 px-3.5 rounded-md border border-[#2C313C] bg-[#121418] hover:border-[#9CA3AF] text-xs font-medium text-[#C7CBD4] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <Images className="w-3.5 h-3.5" />
                       Chọn nhiều ảnh
@@ -167,16 +245,16 @@ export function SignedOutLanding({
               </div>
 
               <p className="text-xs text-[#7C8494]">
-                Ảnh trên máy tính được xử lý trực tiếp trong trình duyệt (không upload lên mạng).
-                Ảnh trên Google Drive chỉ đọc, tạo shortcut/bản sao hoặc tải về — không xoá gốc.
+                Mẹo nhanh: Kéo thả trực tiếp cả thư mục ảnh vào màn hình này để lọc ngay lập tức ·
+                Ảnh gốc trên máy tính &amp; Drive giữ nguyên 100%.
               </p>
 
-              {notice && (
+              {(notice || dropNotice) && (
                 <p
                   role="alert"
                   className="text-sm text-[#FCA5A5] bg-[#2A1416] border border-[#5B262A] rounded-md px-3.5 py-2.5 max-w-lg"
                 >
-                  {notice}
+                  {dropNotice || notice}
                 </p>
               )}
             </div>
@@ -200,7 +278,7 @@ export function SignedOutLanding({
             )}
             <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-[#0C0D10]/90 via-[#0C0D10]/40 to-transparent" />
             <div className="absolute bottom-4 left-5 right-5 flex items-center justify-between text-xs text-[#D4D7DE]">
-              <span>So sánh cạnh nhau · Gợi ý độ nét</span>
+              <span>So sánh đồng bộ · Tự chọn ảnh nét</span>
               <span className="font-mono tabular-nums text-[#F2B705]">Không xoá gốc</span>
             </div>
           </div>
@@ -215,12 +293,12 @@ export function SignedOutLanding({
             <div className="flex items-center gap-2 text-[#F2B705]">
               <Layers className="w-4 h-4 shrink-0" />
               <h2 className="font-display text-base font-semibold text-[#F4F4F6]">
-                01. Gom nhóm ảnh tương đồng
+                01. Gom nhóm &amp; đối chiếu 3 lớp
               </h2>
             </div>
             <p className="text-sm leading-relaxed text-[#949BAA]">
-              Kết hợp phân tích thời gian chụp EXIF, đặc trưng hình ảnh và kiểm tra trực quan
-              bằng AI để phát hiện các loạt ảnh chụp gần nhau hoặc trùng góc máy.
+              Kết hợp thời gian chụp EXIF, kiểm tra chủ thể / bối cảnh / nội dung và đối chiếu AI
+              để gom chính xác loạt ảnh trùng mà không gom nhầm người khác nhau.
             </p>
           </div>
 
@@ -228,12 +306,12 @@ export function SignedOutLanding({
             <div className="flex items-center gap-2 text-[#F2B705]">
               <Tag className="w-4 h-4 shrink-0" />
               <h2 className="font-display text-base font-semibold text-[#F4F4F6]">
-                02. Chấm nét & tự động gắn thẻ
+                02. Duyệt nhanh ít thao tác
               </h2>
             </div>
             <p className="text-sm leading-relaxed text-[#949BAA]">
-              Chấm điểm độ nét, ánh sáng, phát hiện ảnh rung hoặc nhắm mắt và gắn thẻ tiếng Việt
-              (Chân dung, Ngoại cảnh, Ảnh đẹp nhất, Gần giống) trực tiếp vào mô tả Drive.
+              Tự động chấm nét, gắn thẻ AI, chia buổi chụp, hỗ trợ chọn hàng loạt (Shift+Click),
+              hoàn tác Ctrl+Z và soi từng nhóm liên hoàn bằng bàn phím.
             </p>
           </div>
 
@@ -241,12 +319,12 @@ export function SignedOutLanding({
             <div className="flex items-center gap-2 text-[#F2B705]">
               <FolderOpen className="w-4 h-4 shrink-0" />
               <h2 className="font-display text-base font-semibold text-[#F4F4F6]">
-                03. Lọc sang thư mục riêng
+                03. Xuất thư mục riêng an toàn
               </h2>
             </div>
             <p className="text-sm leading-relaxed text-[#949BAA]">
-              Không bao giờ xoá hay di chuyển ảnh gốc. Chọn tạo lối tắt không tốn dung lượng hoặc
-              sao chép kèm thẻ vào thư mục riêng — luôn hỏi xác nhận trước khi thực hiện.
+              Không bao giờ xoá hay di chuyển ảnh gốc. Sao chép trực tiếp sang thư mục mới, đóng
+              gói ZIP chia sẵn nhãn, tạo lối tắt Drive hoặc xuất bảng báo cáo CSV.
             </p>
           </div>
         </section>
