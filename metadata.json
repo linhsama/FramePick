@@ -1,0 +1,6 @@
+{
+  "name": "FramePick — Lọc Ảnh Tương Đồng AI cho Google Drive",
+  "description": "Quét thư mục Google Drive, gom nhóm ảnh chụp gần giống bằng AI, tự động gắn thẻ và lọc vào thư mục riêng mà không xoá ảnh gốc.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
